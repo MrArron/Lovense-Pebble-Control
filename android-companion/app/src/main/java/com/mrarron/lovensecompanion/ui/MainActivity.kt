@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -112,6 +113,8 @@ fun MainScreen() {
     val found by scanner.found.collectAsState()
     val scanning by scanner.scanning.collectAsState()
     var scanError by remember { mutableStateOf<String?>(null) }
+    var hasSearched by remember { mutableStateOf(false) }
+    var showAll by remember { mutableStateOf(false) }
 
     if (showPebbleDialog) {
         PebbleAppPermissionDialog(picker, onDismiss = {
@@ -159,15 +162,32 @@ fun MainScreen() {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 FilledTonalButton(
                     enabled = btGranted && !scanning,
-                    onClick = { scanError = if (scanner.start()) null else "Turn on Bluetooth first." },
+                    onClick = {
+                        scanError = if (scanner.start()) null else "Turn on Bluetooth first."
+                        hasSearched = true
+                    },
                 ) { Text(if (scanning) "Searching…" else "Find toys") }
                 scanError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
-            found.filter { f -> toys.none { it.address == f.address } }.forEach { f ->
+            found.filter { f -> toys.none { it.address == f.address } }.sortedByDescending { it.lovense }.forEach { f ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(f.name, Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        Text(f.name)
+                        if (!f.lovense) Text("Not recognised as a Lovense toy", style = MaterialTheme.typography.bodySmall)
+                    }
                     TextButton(onClick = { app.toys.add(f.address, f.name) }) { Text("Add") }
                 }
+            }
+            if (!scanning && scanError == null && hasSearched && found.none { it.lovense }) {
+                Text(
+                    "No toy found. Make sure it's switched on and not connected to the official Lovense Remote app " +
+                        "(close the app or turn off Bluetooth in it), then try again.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = showAll, onCheckedChange = { showAll = it; scanner.showAll = it })
+                Text("Show all Bluetooth devices (if your toy isn't listed)", style = MaterialTheme.typography.bodySmall)
             }
         }
 
