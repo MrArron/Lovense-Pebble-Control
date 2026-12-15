@@ -50,6 +50,28 @@ class LovenseProtocolTest {
         assertFalse(LovenseProtocol.isCommandService(UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")))
     }
 
+    @Test fun recognisesToysWithoutAnLvsName() {
+        val none = emptyMap<Int, ByteArray>()
+        val dolce = UUID.fromString("4a300001-0023-4bd4-bbd5-a6920e4c5653")
+        val nus = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
+        assertTrue(LovenseProtocol.isLovenseAdvert("LVS-J123", none, emptyList()))
+        assertTrue(LovenseProtocol.isLovenseAdvert(null, none, listOf(dolce)))
+        assertTrue(LovenseProtocol.isLovenseAdvert(null, mapOf(620 to byteArrayOf(0x01, 0xFF.toByte(), 0x21, 0x05)), emptyList()))
+        assertFalse(LovenseProtocol.isLovenseAdvert(null, mapOf(620 to byteArrayOf(0x21, 0xFF.toByte())), emptyList()))
+        assertFalse(LovenseProtocol.isLovenseAdvert(null, mapOf(76 to byteArrayOf(0xFF.toByte(), 0x21)), emptyList()))
+        assertFalse(LovenseProtocol.isLovenseAdvert("Pebble Time 2", none, listOf(nus)))
+    }
+
+    @Test fun modelFromServiceUuid() {
+        assertEquals("Dolce", LovenseProtocol.modelFromService(UUID.fromString("4a300001-0023-4bd4-bbd5-a6920e4c5653")))
+        assertEquals("Lush", LovenseProtocol.modelFromService(UUID.fromString("53300001-0023-4bd4-bbd5-a6920e4c5653")))
+        assertEquals("Gush", LovenseProtocol.modelFromService(UUID.fromString("45440001-0023-4bd4-bbd5-a6920e4c5653")))
+        assertNull(LovenseProtocol.modelFromService(UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")))
+        assertEquals("Dolce", LovenseProtocol.scanDisplayName(null, listOf(UUID.fromString("4a300001-0023-4bd4-bbd5-a6920e4c5653"))))
+        assertEquals("LVS-J123", LovenseProtocol.scanDisplayName("LVS-J123", emptyList()))
+        assertEquals(LovenseProtocol.UNNAMED, LovenseProtocol.scanDisplayName(null, emptyList()))
+    }
+
     @Test fun replyBufferSplitsAndJoins() {
         val b = LovenseProtocol.ReplyBuffer()
         assertEquals(emptyList<String>(), b.feed("8"))

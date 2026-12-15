@@ -7,6 +7,18 @@ decisions and reasoning; this file is the short version meant for pasting
 straight into a `pebble publish` release-notes field or a store listing
 update.
 
+## [Unreleased]
+
+### Fixed
+
+- Bluetooth companion: **Find toys** now also recognises Lovense toys that
+  don't advertise an `LVS-`/`LOVE-` name, by Lovense's manufacturer data or
+  an advertised Lovense service UUID, the same way the Buttplug project
+  matches them. Reported for a Lovense **Dolce**. The model is read from the
+  service UUID, so a Dolce shows up as "Dolce".
+- A **Show all Bluetooth devices** box under Find toys, as a way out for a
+  toy that advertises in some other way, and a hint when nothing is found.
+
 ## [1.3.0] - 2026-10-26
 
 ### Added

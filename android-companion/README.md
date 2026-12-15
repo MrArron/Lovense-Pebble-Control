@@ -16,7 +16,10 @@ Needs the Core Devices Pebble app 1.0.7.7 or newer, Android 10+.
    Bluetooth, add your toy, then switch the watch app to Bluetooth.
 3. To add the toy, close the official Lovense Remote app first (a toy accepts one connection
    at a time and only shows up in a scan when nothing is connected to it),
-   switch the toy on, and tap **Find toys**.
+   switch the toy on, and tap **Find toys**. Toys are recognised by their
+   `LVS-`/`LOVE-` name, Lovense manufacturer data or a Lovense service UUID
+   (the same rules as Buttplug's device config). If yours still isn't
+   listed, tick **Show all Bluetooth devices** and add it from there.
 4. In the Pebble app, open the watch app's settings, **Connect** tab, choose
    **Bluetooth**, and save.
 

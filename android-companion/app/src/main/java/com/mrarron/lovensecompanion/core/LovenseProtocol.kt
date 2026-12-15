@@ -15,8 +15,50 @@ object LovenseProtocol {
 
     fun vibrate(level: Int) = "Vibrate:${level.coerceIn(0, MAX_LEVEL)};"
 
-    /** Every Lovense toy advertises a name starting with one of these. */
+    /** Most Lovense toys advertise a name starting with one of these. */
     fun isLovenseName(name: String?) = name != null && (name.startsWith("LVS-") || name.startsWith("LOVE-"))
+
+    /** Lovense's Bluetooth SIG company ID (0x026C), as listed in Buttplug's device config. */
+    const val MANUFACTURER_ID = 620
+    private val MANUFACTURER_MARK = byteArrayOf(0xFF.toByte(), 0x21)
+
+    /**
+     * Whether a scan result looks like a Lovense toy. Some toys don't advertise an LVS-/LOVE- name
+     * (or Android only sees the name later, from the scan response), so like Buttplug this also
+     * accepts Lovense manufacturer data (company 620 with FF 21 in it) or an advertised Lovense
+     * command service. The generic Nordic UART service is left out: lots of other gadgets use it.
+     */
+    fun isLovenseAdvert(name: String?, manufacturerData: Map<Int, ByteArray>, serviceUuids: Collection<UUID>): Boolean =
+        isLovenseName(name) ||
+            manufacturerData[MANUFACTURER_ID]?.let { containsMark(it) } == true ||
+            serviceUuids.any { isGen3Service(it) }
+
+    private fun containsMark(data: ByteArray): Boolean =
+        (0..data.size - MANUFACTURER_MARK.size).any { i -> MANUFACTURER_MARK.indices.all { data[i + it] == MANUFACTURER_MARK[it] } }
+
+    private fun isGen3Service(uuid: UUID) = uuid.toString().lowercase().endsWith(GEN3_SUFFIX)
+
+    /**
+     * Newer toys put their model code in the first two bytes of the service UUID, as ASCII:
+     * 4a300001-... is "J0", the Dolce; 53300001-... is "S0", the Lush; 45440001-... is "ED", the Gush.
+     * Returns the model name when we know it.
+     */
+    fun modelFromService(uuid: UUID): String? {
+        if (!isGen3Service(uuid)) return null
+        val hex = uuid.toString().take(4)
+        val code = String(charArrayOf(hex.substring(0, 2).toInt(16).toChar(), hex.substring(2, 4).toInt(16).toChar()))
+            .removeSuffix("0")
+        return MODELS[code]
+    }
+
+    /** The name to show in the "Find toys" list: the LVS- name, else the model from the service, else any name. */
+    fun scanDisplayName(name: String?, serviceUuids: Collection<UUID>): String =
+        name?.takeIf { isLovenseName(it) }
+            ?: serviceUuids.firstNotNullOfOrNull { modelFromService(it) }
+            ?: name?.takeIf { it.isNotBlank() }
+            ?: UNNAMED
+
+    const val UNNAMED = "Lovense toy"
 
     private const val GEN3_SUFFIX = "-4bd4-bbd5-a6920e4c5653"
     private val GEN2_SERVICE: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
