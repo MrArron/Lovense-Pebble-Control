@@ -7,7 +7,9 @@ decisions and reasoning; this file is the short version meant for pasting
 straight into a `pebble publish` release-notes field or a store listing
 update.
 
-## [Unreleased]
+## [1.3.1] - 2026-12-15
+
+Companion app only; the watch app is unchanged from 1.3.0.
 
 ### Fixed
 
@@ -18,6 +20,12 @@ update.
   service UUID, so a Dolce shows up as "Dolce".
 - A **Show all Bluetooth devices** box under Find toys, as a way out for a
   toy that advertises in some other way, and a hint when nothing is found.
+
+### Not yet verified
+
+- The Dolce fix has not been tested on a real Dolce yet. If Find toys still
+  misses yours, tick **Show all Bluetooth devices** and please report what
+  name it shows.
 
 ## [1.3.0] - 2026-10-26
 
