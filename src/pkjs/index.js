@@ -100,7 +100,10 @@ function queueAppMessage(payload, onSuccess, onError) {
 
 var APP_NAME = 'Lovense Remote for Pebble';
 
-function postCommand(bodyObj) {
+// onResult (optional) is called with true when Lovense Remote accepted the
+// command and false when it refused it (an error status or a non-200 "code"
+// in the JSON reply) - used to notice when per-motor actions aren't supported.
+function postCommand(bodyObj, onResult) {
   if (isBluetoothMode()) {
     return;
   }
@@ -116,10 +119,24 @@ function postCommand(bodyObj) {
   xhr.setRequestHeader('X-platform', APP_NAME);
   xhr.timeout = 4000;
   xhr.onload = function () {
-    if (xhr.status >= 200 && xhr.status < 300) {
+    var ok = xhr.status >= 200 && xhr.status < 300;
+    if (ok) {
+      try {
+        var resp = JSON.parse(xhr.responseText);
+        if (resp && typeof resp.code === 'number' && resp.code !== 200) {
+          ok = false;
+        }
+      } catch (e) {
+        // Not JSON - go by the HTTP status alone.
+      }
+    }
+    if (ok) {
       console.log('Lovense command sent: ' + (bodyObj.action || bodyObj.name || bodyObj.command));
     } else {
-      console.log('Lovense API returned status ' + xhr.status + ': ' + xhr.responseText);
+      console.log('Lovense API refused ' + (bodyObj.action || bodyObj.command) + ' (status ' + xhr.status + '): ' + xhr.responseText);
+    }
+    if (onResult) {
+      onResult(ok);
     }
   };
   xhr.onerror = function () {
@@ -135,6 +152,32 @@ function postCommand(bodyObj) {
 var PATTERN_STEADY = 0;
 var PATTERN_PULSE = 1;
 var PATTERN_WAVE = 2;
+var PATTERN_ALTERNATE = 3; // dual-motor targets only: motor 1 and motor 2 take turns
+
+// Models with two separately driven vibrators, from Buttplug's device config
+// (the same list as the Android companion's LovenseProtocol.motorCount).
+var DUAL_MOTOR_MODELS = ['dolce', 'edge', 'gemini', 'hyphy'];
+var ALTERNATE_STEP_MS = 1000;
+
+// Lovense's published Standard API lists no per-motor action, so per-motor
+// control over Wi-Fi sends "Vibrate1:N,Vibrate2:N" and watches for a refusal.
+// Once refused, dual-motor toys fall back to linked control for this session.
+var s_perMotorRefused = false;
+
+function motorsForToy(t) {
+  var full = t.fullFunctionNames || [];
+  var perMotor = full.filter(function (f) { return /^Vibrate[0-9]$/.test(f); });
+  if (perMotor.length >= 2) {
+    return 2;
+  }
+  var model = String(t.name || '').toLowerCase();
+  for (var i = 0; i < DUAL_MOTOR_MODELS.length; i++) {
+    if (model.indexOf(DUAL_MOTOR_MODELS[i]) === 0) {
+      return 2;
+    }
+  }
+  return 1;
+}
 
 // Wave's shape, scaled by the chosen intensity into a Pattern Request string.
 var WAVE_SHAPE = [0.2, 0.4, 0.7, 1, 0.7, 0.4];
@@ -148,6 +191,7 @@ var s_toyList = [{ id: null, name: 'All Toys' }];
 var s_selectedToyIndex = 0;
 var s_lastIntensity = 0;
 var s_lastPattern = PATTERN_STEADY;
+var s_lastLevelB = 0;
 var s_toyBattery = {}; // toy id -> 0-100, from GetToys / the battery-changed event
 var s_lastSentToyBattery = null; // avoid re-sending the same value to the watch repeatedly
 
@@ -190,7 +234,12 @@ function setToyListFromEntries(entries) {
     // API's uses 'nickname' (lowercase) - check both rather than guess.
     var nick = t.nickName || t.nickname;
     var label = (nick && nick.length) ? nick : t.name;
-    list.push({ id: t.id, name: (label || t.id || '').substring(0, TOY_NAME_MAX_CHARS) });
+    list.push({
+      id: t.id,
+      name: (label || t.id || '').substring(0, TOY_NAME_MAX_CHARS),
+      model: String(t.model || t.name || '').toLowerCase(),
+      motors: t.motors || motorsForToy(t)
+    });
     knownIds[t.id] = true;
     if (typeof t.battery === 'number') {
       s_toyBattery[t.id] = t.battery;
@@ -201,7 +250,56 @@ function setToyListFromEntries(entries) {
   if (s_selectedToyIndex >= s_toyList.length) {
     s_selectedToyIndex = 0;
   }
+  sendTargetToWatch(false);
   sendToyBatteryIfChanged();
+}
+
+function individualToys() {
+  return s_toyList.filter(function (t) { return t.id && !Array.isArray(t.id); });
+}
+
+// The one toy being driven: the selected toy, or - under "All Toys" with
+// exactly one toy known - that toy. Null for groups and for several toys.
+function targetToy() {
+  var t = s_toyList[s_selectedToyIndex];
+  if (!t) {
+    return null;
+  }
+  if (!t.id) {
+    var toys = individualToys();
+    return toys.length === 1 ? toys[0] : null;
+  }
+  return Array.isArray(t.id) ? null : t;
+}
+
+function currentMotors() {
+  var t = targetToy();
+  return (t && t.motors === 2 && !s_perMotorRefused) ? 2 : 1;
+}
+
+var s_lastSentTarget = null;
+
+// Tells the watch what it's controlling: the name, how many motors it can
+// drive separately (the watch picks its layout from this) and the model, for
+// the custom motor labels. Forced after next_toy so the watch always hears back.
+function sendTargetToWatch(force) {
+  var t = targetToy();
+  var listed = s_toyList[s_selectedToyIndex];
+  var payload = {
+    toy_name: t ? t.name : (listed ? listed.name : 'All Toys'),
+    toy_motors: currentMotors(),
+    toy_model: t ? (t.model || '') : ''
+  };
+  var key = JSON.stringify(payload);
+  if (!force && key === s_lastSentTarget) {
+    return;
+  }
+  s_lastSentTarget = key;
+  queueAppMessage(payload, function () {
+    // delivered
+  }, function () {
+    console.log('Failed to send toy target to watch.');
+  });
 }
 
 // Re-derives the toy list from whatever individual toys are currently known
@@ -211,7 +309,7 @@ function setToyListFromEntries(entries) {
 function refreshToyListFromStorage() {
   var entries = s_toyList
     .filter(function (t) { return t.id && !Array.isArray(t.id); })
-    .map(function (t) { return { id: t.id, name: t.name }; });
+    .map(function (t) { return { id: t.id, name: t.name, model: t.model, motors: t.motors }; });
   setToyListFromEntries(entries);
 }
 
@@ -267,14 +365,6 @@ function sendToyBatteryIfChanged() {
   });
 }
 
-function sendToyNameToWatch(name) {
-  queueAppMessage({ toy_name: name }, function () {
-    // delivered
-  }, function () {
-    console.log('Failed to send toy name to watch.');
-  });
-}
-
 function sendVibrateTo(toyId, intensity, loopRunningSec, loopPauseSec) {
   var clamped = Math.max(0, Math.min(20, intensity));
   var body = { command: 'Function', action: 'Vibrate:' + clamped, timeSec: 0, apiVer: 1 };
@@ -287,6 +377,33 @@ function sendVibrateTo(toyId, intensity, loopRunningSec, loopPauseSec) {
     body.loopPauseSec = loopPauseSec;
   }
   postCommand(body);
+}
+
+// One Function action string for both motors of a dual-motor toy.
+function sendMotorsTo(toyId, a, b, loopRunningSec, loopPauseSec) {
+  var ca = Math.max(0, Math.min(20, a));
+  var cb = Math.max(0, Math.min(20, b));
+  var body = { command: 'Function', action: 'Vibrate1:' + ca + ',Vibrate2:' + cb, timeSec: 0, apiVer: 1 };
+  if (toyId) {
+    body.toy = toyId;
+  }
+  if (loopRunningSec) {
+    body.loopRunningSec = loopRunningSec;
+    body.loopPauseSec = loopPauseSec;
+  }
+  postCommand(body, function (ok) {
+    if (ok || s_perMotorRefused) {
+      return;
+    }
+    s_perMotorRefused = true;
+    console.log('Lovense Remote refused per-motor control - using linked control for this session.');
+    stopAlternate();
+    sendTargetToWatch(true);
+    if (s_isActive) {
+      startPatternTo(currentToyId(), s_lastPattern === PATTERN_ALTERNATE ? PATTERN_STEADY : s_lastPattern,
+        Math.max(ca, cb), Math.max(ca, cb));
+    }
+  });
 }
 
 function sendVibrate(intensity, loopRunningSec, loopPauseSec) {
@@ -308,7 +425,34 @@ function sendWave(intensity) {
   sendWaveTo(currentToyId(), intensity);
 }
 
+var s_alternateTimer = null;
+
+function stopAlternate() {
+  if (s_alternateTimer !== null) {
+    clearInterval(s_alternateTimer);
+    s_alternateTimer = null;
+  }
+}
+
+// Alternate has no Game Mode equivalent, so this side hands the vibration
+// back and forth between the two motors itself, once a second.
+function startAlternateTo(toyId, a, b) {
+  stopAlternate();
+  var first = true;
+  var step = function () {
+    if (first) {
+      sendMotorsTo(toyId, a, 0);
+    } else {
+      sendMotorsTo(toyId, 0, b);
+    }
+    first = !first;
+  };
+  step();
+  s_alternateTimer = setInterval(step, ALTERNATE_STEP_MS);
+}
+
 function sendStopTo(toyId) {
+  stopAlternate();
   // Vibrate:0 overrides any running Function loop or Pattern, so this stops
   // Steady, Pulse, and Wave alike.
   sendVibrateTo(toyId, 0);
@@ -318,18 +462,38 @@ function sendStop() {
   sendStopTo(currentToyId());
 }
 
-function startPatternTo(toyId, pattern, intensity) {
-  if (pattern === PATTERN_PULSE) {
-    sendVibrateTo(toyId, intensity, 2, 2); // 2s on, 2s off, looped by the toy itself
+// levelB is motor 2's level on a dual-motor target (ignored otherwise).
+function startPatternTo(toyId, pattern, intensity, levelB) {
+  stopAlternate();
+  var dual = currentMotors() === 2;
+  var b = (dual && typeof levelB === 'number') ? levelB : intensity;
+  var split = dual && b !== intensity;
+  if (pattern === PATTERN_ALTERNATE) {
+    if (dual) {
+      startAlternateTo(toyId, intensity, b);
+    } else {
+      sendVibrateTo(toyId, intensity, 1, 1);
+    }
+  } else if (pattern === PATTERN_PULSE) {
+    // 2s on, 2s off, looped by the toy itself
+    if (split) {
+      sendMotorsTo(toyId, intensity, b, 2, 2);
+    } else {
+      sendVibrateTo(toyId, intensity, 2, 2);
+    }
   } else if (pattern === PATTERN_WAVE) {
-    sendWaveTo(toyId, intensity);
+    // Game Mode's Pattern command has no per-motor form: both motors follow
+    // the wave together, scaled to the higher of the two levels.
+    sendWaveTo(toyId, Math.max(intensity, b));
+  } else if (split) {
+    sendMotorsTo(toyId, intensity, b);
   } else {
     sendVibrateTo(toyId, intensity);
   }
 }
 
-function startPattern(pattern, intensity) {
-  startPatternTo(currentToyId(), pattern, intensity);
+function startPattern(pattern, intensity, levelB) {
+  startPatternTo(currentToyId(), pattern, intensity, levelB);
 }
 
 var s_isActive = false;
@@ -617,7 +781,7 @@ function sendSecondaryDisplayToWatch(mode) {
 }
 
 function sendTouchPlayModeToWatch(mode) {
-  var value = mode === 'touchscreen' ? 1 : (mode === 'off' ? 2 : 0);
+  var value = mode === 'touchscreen' ? 1 : (mode === 'off' ? 2 : (mode === 'mixer' ? 3 : 0));
   queueAppMessage({ touch_play_mode: value }, function () {
     // delivered
   }, function () {
@@ -638,6 +802,97 @@ function sendBatterySourceToWatch(source) {
     // delivered
   }, function () {
     console.log('Failed to send battery source to watch.');
+  });
+}
+
+// --- Dual-motor and second-time-zone settings ---
+
+var BOTH_MODES = ['same', 'gap'];
+// Second time zones offered for the Analog face's GMT hand (IANA names).
+var TZ_CHOICES = [
+  ['UTC', 'UTC (GMT)'], ['Pacific/Honolulu', 'Honolulu'], ['America/Anchorage', 'Anchorage'],
+  ['America/Los_Angeles', 'Los Angeles'], ['America/Denver', 'Denver'], ['America/Chicago', 'Chicago'],
+  ['America/New_York', 'New York'], ['America/Halifax', 'Halifax'], ['America/Sao_Paulo', 'S\u00e3o Paulo'],
+  ['Europe/London', 'London'], ['Europe/Paris', 'Paris'], ['Europe/Berlin', 'Berlin'],
+  ['Europe/Athens', 'Athens'], ['Europe/Moscow', 'Moscow'], ['Asia/Dubai', 'Dubai'],
+  ['Asia/Kolkata', 'Delhi'], ['Asia/Bangkok', 'Bangkok'], ['Asia/Singapore', 'Singapore'],
+  ['Asia/Shanghai', 'Shanghai'], ['Asia/Tokyo', 'Tokyo'], ['Australia/Sydney', 'Sydney'],
+  ['Pacific/Auckland', 'Auckland']
+];
+var TZ_IDS = TZ_CHOICES.map(function (c) { return c[0]; });
+
+// The zone's current UTC offset in minutes, daylight saving included. Uses
+// Intl when this JS runtime has time zone data; otherwise falls back to the
+// offset the settings page worked out (in the phone's browser) when saved.
+function tzOffsetMinutes(zone) {
+  if (zone === 'UTC') {
+    return 0;
+  }
+  try {
+    var now = new Date();
+    var text = now.toLocaleString('en-US', { timeZone: zone, hour12: false });
+    var m = /(\d+)\/(\d+)\/(\d+),?\s+(\d+):(\d+):(\d+)/.exec(text);
+    if (m) {
+      var hour = parseInt(m[4], 10) % 24;
+      var asUtc = Date.UTC(parseInt(m[3], 10), parseInt(m[1], 10) - 1, parseInt(m[2], 10),
+        hour, parseInt(m[5], 10), parseInt(m[6], 10));
+      return Math.round((asUtc - Math.floor(now.getTime() / 1000) * 1000) / 60000);
+    }
+  } catch (e) {
+    // No time zone data - use the saved fallback below.
+  }
+  var saved = parseInt(getSetting('tzFallbackOffset', '0'), 10);
+  return isNaN(saved) ? 0 : saved;
+}
+
+function sendDualSettingsToWatch() {
+  var zone = getEnumSetting('tzZone', TZ_IDS, 'UTC');
+  queueAppMessage({
+    both_mode: getEnumSetting('bothMode', BOTH_MODES, 'same') === 'gap' ? 1 : 0,
+    tz_offset_minutes: tzOffsetMinutes(zone),
+    gmt_24h: getSetting('gmt24h', '0') === '1' ? 1 : 0
+  }, function () {
+    // delivered
+  }, function () {
+    console.log('Failed to send dual-motor settings to watch.');
+  });
+}
+
+// Motor labels are kept as JSON {model: [label1, label2]} and sent to the
+// watch as "dolce=Inner,Outer;edge=Base,Tip" - short, and easy to parse in C.
+var MOTOR_LABEL_MAX = 7;
+
+function cleanMotorLabel(s) {
+  return String(s || '').replace(/[,;=|]/g, '').replace(/^\s+|\s+$/g, '').substring(0, MOTOR_LABEL_MAX);
+}
+
+function motorLabelsWire() {
+  var labels;
+  try {
+    labels = JSON.parse(getSetting('motorLabels', '{}')) || {};
+  } catch (e) {
+    labels = {};
+  }
+  var parts = [];
+  DUAL_MOTOR_MODELS.forEach(function (model) {
+    var pair = labels[model];
+    if (!pair) {
+      return;
+    }
+    var a = cleanMotorLabel(pair[0]);
+    var b = cleanMotorLabel(pair[1]);
+    if (a || b) {
+      parts.push(model + '=' + a + ',' + b);
+    }
+  });
+  return parts.join(';');
+}
+
+function sendMotorLabelsToWatch() {
+  queueAppMessage({ motor_labels: motorLabelsWire() }, function () {
+    // delivered
+  }, function () {
+    console.log('Failed to send motor labels to watch.');
   });
 }
 
@@ -691,6 +946,10 @@ Pebble.addEventListener('ready', function () {
   sendDiscreteActiveColorToWatch();
   sendBatterySourceToWatch(getSetting('batterySource', 'watch'));
   sendLinkModeToWatch();
+  sendDualSettingsToWatch();
+  sendMotorLabelsToWatch();
+  // Daylight saving can move the second time zone's offset while the app is open.
+  setInterval(sendDualSettingsToWatch, 60 * 60 * 1000);
   checkToyConnection(); // immediate baseline before the socket handshake completes
   connectToyEvents();
 });
@@ -699,6 +958,7 @@ Pebble.addEventListener('appmessage', function (e) {
   var command = e.payload.command;
   var intensity = e.payload.intensity;
   var pattern = e.payload.pattern || PATTERN_STEADY;
+  var levelB = typeof e.payload.level_b === 'number' ? e.payload.level_b : intensity;
 
   if (isBluetoothMode()) {
     // The Android companion receives these same messages and drives the
@@ -716,25 +976,36 @@ Pebble.addEventListener('appmessage', function (e) {
     s_isActive = true;
     s_lastIntensity = intensity;
     s_lastPattern = pattern;
-    startPattern(pattern, intensity);
+    s_lastLevelB = levelB;
+    startPattern(pattern, intensity, levelB);
     startConnectivityPolling();
   } else if (command === 'pause' || command === 'stop') {
     s_isActive = false;
     sendStop();
     stopConnectivityPolling();
-  } else if (command === 'ping' || command === 'hello') {
+  } else if (command === 'hello') {
+    // Watch (re)launched: it starts on "Both" and needs to know the target.
+    sendTargetToWatch(true);
+  } else if (command === 'ping') {
     // Paused-mode UP/DOWN press - the connectivity check above already
     // covered it, nothing further to do.
   } else if (command === 'next_toy') {
     var oldToyId = currentToyId();
     s_selectedToyIndex = (s_selectedToyIndex + 1) % s_toyList.length;
+    // With one toy known, "All Toys" would just repeat it - skip that stop.
+    if (s_selectedToyIndex === 0 && individualToys().length === 1 && s_toyList.length > 1) {
+      s_selectedToyIndex = 1;
+    }
     var newToyId = currentToyId();
     if (s_isActive) {
-      // Move the running pattern from the old target to the new one.
+      // Move the running pattern from the old target to the new one. The
+      // watch resets to "Both" on a target change and resends its levels,
+      // so start the new target linked at motor 1's level.
+      var pattern2 = (s_lastPattern === PATTERN_ALTERNATE && currentMotors() !== 2) ? PATTERN_STEADY : s_lastPattern;
       sendStopTo(oldToyId);
-      startPatternTo(newToyId, s_lastPattern, s_lastIntensity);
+      startPatternTo(newToyId, pattern2, s_lastIntensity, s_lastIntensity);
     }
-    sendToyNameToWatch(s_toyList[s_selectedToyIndex].name);
+    sendTargetToWatch(true);
     sendToyBatteryIfChanged();
   } else {
     console.log('Unknown command from watch: ' + command);
@@ -749,7 +1020,31 @@ Pebble.addEventListener('showConfiguration', function () {
   var discreteFace = getEnumSetting('discreteFace', ['analog', 'chrono'], 'analog');
   var batterySource = getEnumSetting('batterySource', ['watch', 'toy'], 'watch');
   var secondaryDisplay = getEnumSetting('secondaryDisplay', ['date', 'steps', 'heartrate'], 'date');
-  var touchPlayMode = getEnumSetting('touchPlayMode', ['accel', 'touchscreen', 'off'], 'accel');
+  var touchPlayMode = getEnumSetting('touchPlayMode', ['accel', 'touchscreen', 'mixer', 'off'], 'accel');
+  var bothMode = getEnumSetting('bothMode', BOTH_MODES, 'same');
+  var tzZone = getEnumSetting('tzZone', TZ_IDS, 'UTC');
+  var gmt24h = getSetting('gmt24h', '0') === '1';
+  var motorLabels;
+  try {
+    motorLabels = JSON.parse(getSetting('motorLabels', '{}')) || {};
+  } catch (e) {
+    motorLabels = {};
+  }
+  var tzOptionsHtml = TZ_CHOICES.map(function (c) {
+    return '<option value="' + escapeHtml(c[0]) + '"' + (c[0] === tzZone ? ' selected' : '') + '>' + escapeHtml(c[1]) + '</option>';
+  }).join('');
+  var motorLabelsHtml = DUAL_MOTOR_MODELS.map(function (model) {
+    var pair = motorLabels[model] || ['', ''];
+    var title = model.charAt(0).toUpperCase() + model.substring(1);
+    return '<p class="m3-hint" style="margin:10px 0 6px;font-weight:600">' + title + '</p>' +
+      '<div style="display:flex;gap:8px">' +
+      [0, 1].map(function (i) {
+        var v = escapeHtml(cleanMotorLabel(pair[i]));
+        return '<div class="m3-field-wrap" style="flex:1;margin-bottom:0"><input type="text" maxlength="' + MOTOR_LABEL_MAX + '" ' +
+          'id="label-' + model + '-' + i + '" class="m3-field' + (v ? ' filled' : '') + '" oninput="onFieldInput(this)" value="' + v + '">' +
+          '<span class="m3-field-label">Motor ' + (i + 1) + '</span></div>';
+      }).join('') + '</div>';
+  }).join('');
   var autoTimeoutMinutes = getEnumSetting('autoTimeoutMinutes', ['0', '1', '3', '5', '10', '15'], '3');
 
   // Basic's fields are the single source of truth for the unified Custom-tab
@@ -1161,6 +1456,15 @@ Pebble.addEventListener('showConfiguration', function () {
     '<label for="secondary-heartrate">Heart rate — current BPM</label></div>' +
     '</div>' +
 
+    '<p class="m3-section-title">Second time zone (Analog face)</p>' +
+    '<div class="m3-card">' +
+    '<p class="m3-hint" style="margin-bottom:10px">With a two-motor toy, the Analog face adds a travel-watch GMT hand for motor 2. When the watch is idle, that hand shows this time zone.</p>' +
+    '<select id="tzZone" class="m3-field" style="padding:14px">' + tzOptionsHtml + '</select>' +
+    '<input type="hidden" id="tzFallbackOffset" value="0">' +
+    '<div class="m3-radio-item" style="margin-top:10px"><input type="checkbox" id="gmt24h" ' + (gmt24h ? 'checked' : '') + '>' +
+    '<div><label for="gmt24h">24-hour GMT hand</label><p>Turns once a day, like a pilot\'s watch. Off: reads like an extra hour hand.</p></div></div>' +
+    '</div>' +
+
     '<p class="m3-section-title">Battery row (Basic mode)</p>' +
     '<div class="m3-card">' +
     '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="batterySource" id="batt-watch" value="watch" ' + (batterySource === 'watch' ? 'checked' : '') + '>' +
@@ -1190,8 +1494,19 @@ Pebble.addEventListener('showConfiguration', function () {
     '<div><label for="touch-accel">Double-knock</label><p>Accelerometer — two knocks within 400ms</p></div></div>' +
     '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="touchPlayMode" id="touch-screen" value="touchscreen" ' + (touchPlayMode === 'touchscreen' ? 'checked' : '') + '>' +
     '<div><label for="touch-screen">Touchscreen</label><p>Double-tap to pause/resume, long-press to change pattern</p></div></div>' +
+    '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="touchPlayMode" id="touch-mixer" value="mixer" ' + (touchPlayMode === 'mixer' ? 'checked' : '') + '>' +
+    '<div><label for="touch-mixer">Mixer</label><p>Touchscreen, plus with a two-motor toy the left half of the screen sets motor 1 and the right half motor 2</p></div></div>' +
     '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="touchPlayMode" id="touch-off" value="off" ' + (touchPlayMode === 'off' ? 'checked' : '') + '>' +
     '<label for="touch-off">Off — side buttons only</label></div>' +
+    '</div>' +
+
+    '<p class="m3-section-title">Two-motor toys</p>' +
+    '<div class="m3-card">' +
+    '<p class="m3-hint" style="margin-bottom:10px">Toys like the Dolce and Edge have two motors. Hold SELECT on the watch to step through Both, Motor 1 and Motor 2. This sets what UP and DOWN do on Both.</p>' +
+    '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="bothMode" id="both-same" value="same" ' + (bothMode === 'same' ? 'checked' : '') + '>' +
+    '<div><label for="both-same">Same level <span style="font-size:11px;opacity:.65">(default)</span></label><p>Both motors always match</p></div></div>' +
+    '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="bothMode" id="both-gap" value="gap" ' + (bothMode === 'gap' ? 'checked' : '') + '>' +
+    '<div><label for="both-gap">Keep the gap</label><p>Both motors move together, keeping any difference you set on Motor 1 or Motor 2</p></div></div>' +
     '</div>' +
 
     '<p class="m3-section-title">Safety auto-pause</p>' +
@@ -1226,6 +1541,12 @@ Pebble.addEventListener('showConfiguration', function () {
     '<div class="m3-field-wrap" style="margin-top:12px;margin-bottom:0"><input type="text" id="newGroupName" class="m3-field" oninput="onFieldInput(this)">' +
     '<span class="m3-field-label">Group name</span></div>' +
     '<button type="button" class="m3-btn-tonal m3-ripple-target" style="margin-top:10px" onclick="saveGroup()">Save group</button>' +
+    '</div>' +
+
+    '<p class="m3-section-title">Motor names</p>' +
+    '<div class="m3-card">' +
+    '<p class="m3-hint">Lovense doesn\'t publish names for each motor, so the watch calls them 1 and 2. Once you know which is which, name them here (up to 7 letters), for example Inner and Outer.</p>' +
+    motorLabelsHtml +
     '</div>' +
 
     '<div class="m3-disclaimer">' +
@@ -1606,6 +1927,18 @@ Pebble.addEventListener('showConfiguration', function () {
     'touchPlayMode=touchPlayMode?touchPlayMode.value:"accel";' +
     'var autoTimeoutMinutes=document.querySelector(\'input[name="autoTimeoutMinutes"]:checked\');' +
     'autoTimeoutMinutes=autoTimeoutMinutes?autoTimeoutMinutes.value:"3";' +
+    'var bothMode=document.querySelector(\'input[name="bothMode"]:checked\');' +
+    'bothMode=bothMode?bothMode.value:"same";' +
+    'var tzZone=document.getElementById("tzZone").value;' +
+    'var tzFallback=0;' +
+    'try{var nw=new Date();var tx=nw.toLocaleString("en-US",{timeZone:tzZone,hour12:false});' +
+    'var mm=/(\\d+)\\/(\\d+)\\/(\\d+),?\\s+(\\d+):(\\d+):(\\d+)/.exec(tx);' +
+    'if(mm){tzFallback=Math.round((Date.UTC(+mm[3],mm[1]-1,+mm[2],(+mm[4])%24,+mm[5],+mm[6])-Math.floor(nw.getTime()/1000)*1000)/60000);}}catch(err){}' +
+    'var motorLabels={};' +
+    JSON.stringify(DUAL_MOTOR_MODELS) + '.forEach(function(m){' +
+    'var a=document.getElementById("label-"+m+"-0").value,b=document.getElementById("label-"+m+"-1").value;' +
+    'if(a||b){motorLabels[m]=[a,b];}' +
+    '});' +
     'var result={' +
     'linkMode:document.getElementById("linkMode").value,' +
     'lovenseHost:host,' +
@@ -1616,6 +1949,11 @@ Pebble.addEventListener('showConfiguration', function () {
     'secondaryDisplay:secondaryDisplay,' +
     'touchPlayMode:touchPlayMode,' +
     'autoTimeoutMinutes:autoTimeoutMinutes,' +
+    'bothMode:bothMode,' +
+    'tzZone:tzZone,' +
+    'tzFallbackOffset:String(tzFallback),' +
+    'gmt24h:document.getElementById("gmt24h").checked?"1":"0",' +
+    'motorLabels:JSON.stringify(motorLabels),' +
     'basicColorBg:document.getElementById("basicColorBg").value,' +
     'basicColorText:document.getElementById("basicColorText").value,' +
     'basicColorAccent:document.getElementById("basicColorAccent").value,' +
@@ -1697,6 +2035,25 @@ Pebble.addEventListener('webviewclosed', function (e) {
     if (settings.autoTimeoutMinutes !== undefined) {
       localStorage.setItem('autoTimeoutMinutes', settings.autoTimeoutMinutes);
       sendAutoTimeoutMinutesToWatch(settings.autoTimeoutMinutes);
+    }
+    if (settings.bothMode !== undefined || settings.tzZone !== undefined || settings.gmt24h !== undefined) {
+      if (BOTH_MODES.indexOf(settings.bothMode) !== -1) {
+        localStorage.setItem('bothMode', settings.bothMode);
+      }
+      if (TZ_IDS.indexOf(settings.tzZone) !== -1) {
+        localStorage.setItem('tzZone', settings.tzZone);
+      }
+      if (settings.tzFallbackOffset !== undefined) {
+        localStorage.setItem('tzFallbackOffset', String(parseInt(settings.tzFallbackOffset, 10) || 0));
+      }
+      if (settings.gmt24h !== undefined) {
+        localStorage.setItem('gmt24h', settings.gmt24h === '1' ? '1' : '0');
+      }
+      sendDualSettingsToWatch();
+    }
+    if (settings.motorLabels !== undefined) {
+      localStorage.setItem('motorLabels', settings.motorLabels);
+      sendMotorLabelsToWatch();
     }
     if (settings.batterySource !== undefined) {
       localStorage.setItem('batterySource', settings.batterySource);

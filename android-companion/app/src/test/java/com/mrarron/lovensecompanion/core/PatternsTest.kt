@@ -26,4 +26,13 @@ class PatternsTest {
     @Test fun unknownPatternIsSteady() {
         assertEquals(listOf(Step(5, null)), Patterns.steps(9, 5))
     }
+
+    @Test fun dualStepsScaleEachMotor() {
+        assertEquals(listOf(DualStep(4, 10, 2000), DualStep(0, 0, 2000)), Patterns.dualSteps(Patterns.PULSE, 4, 10))
+        assertEquals(listOf(4, 8, 14, 20, 14, 8), Patterns.dualSteps(Patterns.WAVE, 10, 20).map { it.b })
+    }
+
+    @Test fun alternateSwapsMotorsEverySecond() {
+        assertEquals(listOf(DualStep(8, 0, 1000), DualStep(0, 12, 1000)), Patterns.dualSteps(Patterns.ALTERNATE, 8, 12))
+    }
 }

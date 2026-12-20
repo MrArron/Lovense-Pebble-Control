@@ -15,6 +15,26 @@ object LovenseProtocol {
 
     fun vibrate(level: Int) = "Vibrate:${level.coerceIn(0, MAX_LEVEL)};"
 
+    /** One motor of a multi-motor toy, numbered from 1 ("Vibrate1:N;", "Vibrate2:N;"). */
+    fun vibrateMotor(motor: Int, level: Int) = "Vibrate$motor:${level.coerceIn(0, MAX_LEVEL)};"
+
+    /**
+     * Models with two separately driven vibrators, from Buttplug's device config (v3): Dolce (J),
+     * Edge (P), Gemini (N) and Hyphy (EB). Toys with three or more motors (Lapis, Flexer) use the
+     * Mply command instead and are treated as single-motor (linked) for now.
+     */
+    private val DUAL_MOTOR_MODELS = setOf("Dolce", "Edge", "Gemini", "Hyphy")
+
+    /** How many motors the watch can drive separately on a toy with this display name: 2 or 1. */
+    fun motorCount(name: String?): Int = if (name != null && DUAL_MOTOR_MODELS.any { name.startsWith(it, ignoreCase = true) }) 2 else 1
+
+    /**
+     * The commands that set motor 1 to [a] and motor 2 to [b]. Matching levels (and single-motor
+     * toys) use the plain "Vibrate:N;", which moves every motor, as Buttplug does.
+     */
+    fun levelCommands(motors: Int, a: Int, b: Int): List<String> =
+        if (motors >= 2 && a != b) listOf(vibrateMotor(1, a), vibrateMotor(2, b)) else listOf(vibrate(a))
+
     /** Most Lovense toys advertise a name starting with one of these. */
     fun isLovenseName(name: String?) = name != null && (name.startsWith("LVS-") || name.startsWith("LOVE-"))
 
