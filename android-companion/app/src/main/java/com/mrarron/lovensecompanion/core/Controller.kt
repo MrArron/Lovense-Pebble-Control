@@ -23,7 +23,9 @@ interface ToyPort {
     /** Connect every saved toy that isn't connected yet; keep retrying until [disconnectAll]. */
     fun connectAll()
     fun disconnectAll()
-    fun setLevel(addresses: List<String>, level: Int)
+    /** Motor 1 to [a] and motor 2 to [b] on each toy; single-motor toys take [a]. */
+    fun setLevels(addresses: List<String>, a: Int, b: Int)
+    fun setLevel(addresses: List<String>, level: Int) = setLevels(addresses, level, level)
 }
 
 /** Queues one AppMessage to the watch. Values are Int or String. */
@@ -42,6 +44,8 @@ data class WatchMessage(
     val intensity: Int? = null,
     val pattern: Int? = null,
     val linkMode: Int? = null,
+    /** Motor 2's level on a dual-motor target; missing from older watch builds. */
+    val levelB: Int? = null,
 )
 
 /**
@@ -75,6 +79,8 @@ class Controller(
         const val KEY_TOY_CONNECTED = "toy_connected"
         const val KEY_TOY_NAME = "toy_name"
         const val KEY_TOY_BATTERY = "toy_battery"
+        const val KEY_TOY_MOTORS = "toy_motors"
+        const val KEY_TOY_MODEL = "toy_model"
     }
 
     var watchOpen = false
@@ -83,6 +89,7 @@ class Controller(
 
     private var active = false
     private var intensity = 0
+    private var levelB = 0
     private var pattern = Patterns.STEADY
     /** null = all connected toys, else one toy's address. */
     private var selected: String? = null
@@ -92,6 +99,7 @@ class Controller(
 
     private var sentBtState: Int? = null
     private var sentBattery: Int? = null
+    private var sentTarget: Map<String, Any>? = null
     private var connectedAddresses: Set<String> = emptySet()
 
     init {
@@ -104,6 +112,7 @@ class Controller(
         watchOpen = true
         sentBtState = null
         sentBattery = null
+        sentTarget = null
         disconnectJob?.cancel()
         if (bluetooth) {
             toys.connectAll()
@@ -134,6 +143,7 @@ class Controller(
         disconnectJob?.cancel()
         toys.connectAll()
         msg.intensity?.let { intensity = it }
+        levelB = msg.levelB ?: intensity
         msg.pattern?.let { pattern = it }
 
         when (msg.command) {
@@ -151,7 +161,7 @@ class Controller(
                 sentBtState = null
                 sentBattery = null
                 if (active) startPattern()
-                watch.send(mapOf(KEY_TOY_NAME to currentName()))
+                sendTarget()
             }
             else -> Unit // "ping" and anything unknown: just refresh state below
         }
@@ -159,15 +169,20 @@ class Controller(
     }
 
     private fun nextToy() {
-        val options = listOf<String?>(null) + connectedInOrder()
+        val connected = connectedInOrder()
+        // With one toy connected, "All Toys" would just repeat that toy, so it's left out.
+        val options: List<String?> = if (connected.size == 1) connected else listOf<String?>(null) + connected
         val i = options.indexOf(selected).coerceAtLeast(0)
         val old = targets()
         selected = options[(i + 1) % options.size]
         if (active) {
             toys.setLevel(old - targets().toSet(), 0)
+            // The watch resets to "Both" on every target change and will resend its levels;
+            // until then play motor 1's level on every motor.
+            levelB = intensity
             startPattern()
         }
-        watch.send(mapOf(KEY_TOY_NAME to currentName()))
+        sendTarget()
         sentBattery = null
     }
 
@@ -179,23 +194,44 @@ class Controller(
         return if (sel == null) connected else connected.filter { it == sel }
     }
 
-    private fun currentName(): String {
-        val sel = selected ?: return ALL_TOYS
-        val toy = toys.toys.value.firstOrNull { it.address == sel } ?: return ALL_TOYS
-        return toy.name.take(NAME_MAX_CHARS)
+    /** The one toy being driven: the selected one, or the only connected one under "All Toys". */
+    private fun singleTarget(): Toy? {
+        val list = toys.toys.value
+        val sel = selected
+        if (sel != null) return list.firstOrNull { it.address == sel }
+        return list.filter { it.connected }.singleOrNull()
+    }
+
+    private fun currentName(): String = singleTarget()?.name?.take(NAME_MAX_CHARS) ?: ALL_TOYS
+
+    /** 2 when the target is one dual-motor toy; "All Toys" with several toys is always linked (1). */
+    private fun currentMotors(): Int = LovenseProtocol.motorCount(singleTarget()?.name)
+
+    private fun targetInfo(): Map<String, Any> = mapOf(
+        KEY_TOY_NAME to currentName(),
+        KEY_TOY_MOTORS to currentMotors(),
+        KEY_TOY_MODEL to (singleTarget()?.name?.lowercase() ?: ""),
+    )
+
+    /** Tells the watch what it is now controlling. Always sent after next_toy, so the watch hears back. */
+    private fun sendTarget() {
+        val info = targetInfo()
+        sentTarget = info
+        watch.send(info)
     }
 
     private fun startPattern() {
         patternJob?.cancel()
-        val steps = Patterns.steps(pattern, intensity)
+        val b = if (currentMotors() == 2) levelB else intensity
+        val steps = Patterns.dualSteps(pattern, intensity, b)
         patternJob = scope.launch {
             if (steps.size == 1 && steps[0].durationMs == null) {
-                toys.setLevel(targets(), steps[0].level)
+                toys.setLevels(targets(), steps[0].a, steps[0].b)
                 return@launch
             }
             while (isActive) {
                 for (step in steps) {
-                    toys.setLevel(targets(), step.level)
+                    toys.setLevels(targets(), step.a, step.b)
                     delay(step.durationMs ?: Long.MAX_VALUE)
                 }
             }
@@ -226,7 +262,6 @@ class Controller(
         if (sel != null && sel !in nowConnected) {
             // The selected toy dropped out: fall back to all toys, like the JS side does.
             selected = null
-            watch.send(mapOf(KEY_TOY_NAME to ALL_TOYS))
         }
         // A toy that (re)connects mid-session picks up whatever is playing.
         if (active && newlyConnected.isNotEmpty()) startPattern()
@@ -235,6 +270,13 @@ class Controller(
 
     private fun pushState() {
         if (!watchOpen) return
+        // The target can change without a press: a toy dropping out, or "All Toys" becoming a
+        // single toy as toys connect. The watch picks its layout from toy_motors, so keep it current.
+        val info = targetInfo()
+        if (info != sentTarget) {
+            sentTarget = info
+            watch.send(info)
+        }
         val list = toys.toys.value
         val state = when {
             list.any { it.connected } -> BT_CONNECTED

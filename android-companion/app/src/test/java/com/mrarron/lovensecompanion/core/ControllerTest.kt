@@ -16,6 +16,7 @@ class ControllerTest {
     private class FakeToys : ToyPort {
         override val toys = MutableStateFlow(listOf(Toy("A", "Lush"), Toy("B", "Hush")))
         val levels = mutableListOf<Pair<List<String>, Int>>()
+        val dual = mutableListOf<Triple<List<String>, Int, Int>>()
         var connectCalls = 0
         var disconnectCalls = 0
 
@@ -28,8 +29,9 @@ class ControllerTest {
             toys.value = toys.value.map { it.copy(connected = false, connecting = false) }
         }
 
-        override fun setLevel(addresses: List<String>, level: Int) {
-            levels += addresses to level
+        override fun setLevels(addresses: List<String>, a: Int, b: Int) {
+            levels += addresses to a
+            dual += Triple(addresses, a, b)
         }
 
         fun connect(vararg addresses: String, battery: Int? = null) {
@@ -48,8 +50,8 @@ class ControllerTest {
         fun sentValues(key: String) = sent.mapNotNull { it[key] }
     }
 
-    private fun msg(command: String, intensity: Int = 0, pattern: Int = Patterns.STEADY, link: Int? = Controller.LINK_BLUETOOTH) =
-        WatchMessage(command, intensity, pattern, link)
+    private fun msg(command: String, intensity: Int = 0, pattern: Int = Patterns.STEADY, link: Int? = Controller.LINK_BLUETOOTH, levelB: Int? = null) =
+        WatchMessage(command, intensity, pattern, link, levelB)
 
     @Test fun steadyVibrateGoesToAllConnectedToys() = runTest {
         val s = Setup(this)
@@ -138,7 +140,7 @@ class ControllerTest {
         s.controller.onMessage(msg("next_toy", 6))
         s.controller.onMessage(msg("next_toy", 6))
         runCurrent()
-        assertEquals(listOf("Lush", "Hush", Controller.ALL_TOYS), s.sentValues(Controller.KEY_TOY_NAME))
+        assertEquals(listOf(Controller.ALL_TOYS, "Lush", "Hush", Controller.ALL_TOYS), s.sentValues(Controller.KEY_TOY_NAME))
         assertEquals(listOf("A", "B") to 6, s.lastLevel())
     }
 
@@ -162,7 +164,8 @@ class ControllerTest {
         runCurrent()
         s.toys.toys.value = s.toys.toys.value.map { if (it.address == "A") it.copy(connected = false) else it }
         runCurrent()
-        assertEquals(Controller.ALL_TOYS, s.sentValues(Controller.KEY_TOY_NAME).last())
+        // Back on "All Toys", which with only the Hush left connected is reported as the Hush.
+        assertEquals("Hush", s.sentValues(Controller.KEY_TOY_NAME).last())
     }
 
     @Test fun closingTheWatchAppStopsAndLaterDisconnects() = runTest {
@@ -211,5 +214,70 @@ class ControllerTest {
         s.controller.onMessage(msg("next_toy"))
         runCurrent()
         assertEquals("Solace Pr", s.sentValues(Controller.KEY_TOY_NAME).last())
+    }
+
+    @Test fun dualMotorToyIsReportedWithTwoMotors() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"), Toy("A", "Lush"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D")
+        runCurrent()
+        // One toy connected: "All Toys" collapses to that toy.
+        assertEquals("Dolce", s.sentValues(Controller.KEY_TOY_NAME).last())
+        assertEquals(2, s.sentValues(Controller.KEY_TOY_MOTORS).last())
+        assertEquals("dolce", s.sentValues(Controller.KEY_TOY_MODEL).last())
+        s.toys.connect("D", "A")
+        runCurrent()
+        assertEquals(Controller.ALL_TOYS, s.sentValues(Controller.KEY_TOY_NAME).last())
+        assertEquals(1, s.sentValues(Controller.KEY_TOY_MOTORS).last())
+    }
+
+    @Test fun separateLevelsReachADualMotorToy() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D")
+        runCurrent()
+        s.controller.onMessage(msg("vibrate", 4, levelB = 16))
+        runCurrent()
+        assertEquals(Triple(listOf("D"), 4, 16), s.toys.dual.last())
+    }
+
+    @Test fun groupOfToysIgnoresMotorTwo() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"), Toy("A", "Lush"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D", "A")
+        runCurrent()
+        s.controller.onMessage(msg("vibrate", 6, levelB = 18))
+        runCurrent()
+        assertEquals(Triple(listOf("D", "A"), 6, 6), s.toys.dual.last())
+    }
+
+    @Test fun singleToyCycleStaysOnThatToy() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D")
+        runCurrent()
+        val before = s.sentValues(Controller.KEY_TOY_NAME).size
+        s.controller.onMessage(msg("next_toy"))
+        runCurrent()
+        // The watch always hears back after next_toy, even when the target didn't change.
+        assertEquals(before + 1, s.sentValues(Controller.KEY_TOY_NAME).size)
+        assertEquals("Dolce", s.sentValues(Controller.KEY_TOY_NAME).last())
+    }
+
+    @Test fun alternateHandsOffBetweenMotors() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D")
+        runCurrent()
+        s.controller.onMessage(msg("vibrate", 10, Patterns.ALTERNATE, levelB = 14))
+        runCurrent()
+        assertEquals(Triple(listOf("D"), 10, 0), s.toys.dual.last())
+        advanceTimeBy(1001)
+        assertEquals(Triple(listOf("D"), 0, 14), s.toys.dual.last())
     }
 }

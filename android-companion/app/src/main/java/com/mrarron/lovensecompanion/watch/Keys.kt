@@ -17,7 +17,8 @@ object Keys {
         "basic_bg_color", "basic_text_color", "basic_accent_color", "discrete_bezel_color",
         "discrete_bg_color", "discrete_text_color", "discrete_active_color", "discrete_face",
         "battery_source", "toy_battery", "secondary_display", "touch_play_mode",
-        "auto_timeout_minutes", "link_mode",
+        "auto_timeout_minutes", "link_mode", "level_b", "motor_focus", "toy_motors", "toy_model",
+        "both_mode", "tz_offset_minutes", "gmt_24h", "motor_labels",
     ).mapIndexed { i, name -> name to (10000u + i.toUInt()) }.toMap()
 
     fun number(name: String): UInt = NUMBERS[name] ?: error("Unknown message key $name")
@@ -54,4 +55,5 @@ fun PebbleDictionary.toWatchMessage() = WatchMessage(
     intensity = int("intensity"),
     pattern = int("pattern"),
     linkMode = int("link_mode"),
+    levelB = int("level_b"),
 )

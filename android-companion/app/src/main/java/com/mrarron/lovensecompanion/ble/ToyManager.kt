@@ -38,9 +38,12 @@ class ToyManager(
         connections.values.forEach { it.disconnect() }
     }
 
-    override fun setLevel(addresses: List<String>, level: Int) {
-        val cmd = LovenseProtocol.vibrate(level)
-        addresses.forEach { connections[it]?.send(cmd) }
+    override fun setLevels(addresses: List<String>, a: Int, b: Int) {
+        addresses.forEach { address ->
+            val motors = LovenseProtocol.motorCount(_toys.value.firstOrNull { it.address == address }?.name)
+            val c = connections[address] ?: return@forEach
+            LovenseProtocol.levelCommands(motors, a, b).forEach { c.send(it) }
+        }
     }
 
     fun connect(address: String) {

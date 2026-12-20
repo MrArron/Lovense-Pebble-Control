@@ -9,7 +9,7 @@ class KeysTest {
     @Test fun keysMatchPackageJson() {
         val pkg = listOf(File("../../package.json"), File("../package.json")).first { it.exists() }.readText()
         val block = Regex("\"messageKeys\"\\s*:\\s*\\[(.*?)]", RegexOption.DOT_MATCHES_ALL).find(pkg)!!.groupValues[1]
-        val names = Regex("\"([a-z_]+)\"").findAll(block).map { it.groupValues[1] }.toList()
+        val names = Regex("\"([a-z0-9_]+)\"").findAll(block).map { it.groupValues[1] }.toList()
         assertEquals(names, Keys.NUMBERS.keys.toList())
         names.forEachIndexed { i, n -> assertEquals(10000u + i.toUInt(), Keys.number(n)) }
     }

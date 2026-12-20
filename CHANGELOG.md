@@ -7,6 +7,50 @@ decisions and reasoning; this file is the short version meant for pasting
 straight into a `pebble publish` release-notes field or a store listing
 update.
 
+## [1.4.0] - Unreleased
+
+### Added
+
+- **Two-motor toys** (Dolce, Edge, Gemini, Hyphy): control each motor on its
+  own. With one of these selected, Hold SELECT steps Both → Motor 1 →
+  Motor 2 before moving on to the next toy, with a distinct long buzz for
+  each so you can tell without looking. UP/DOWN move whichever is in focus.
+  Every new toy starts on Both.
+- On **Both**, UP/DOWN keep the two motors at the same level by default. A
+  new **Two-motor toys** setting (Control tab) can instead keep the gap
+  between them.
+- **Basic** shows both levels side by side, with the focused motor large.
+  The tip line says what the next Hold SELECT does. A one-time card explains
+  the motor cycle the first time a two-motor toy is selected.
+- **Analog face**: a GMT-style hand for motor 2. When you're not pressing
+  buttons it reads a second time zone, like a real GMT watch. Pick the zone
+  on the Display tab (GMT by default) and choose a 12- or 24-hour scale.
+- **Digital face**: two sub-dials, one per motor, and a fourth column in
+  the pattern register.
+- **Alternate** pattern for two-motor toys: the motors take turns, one
+  second each.
+- **Mixer** touch mode (Pebble Time 2, Pebble Round 2): swipe the left half
+  of the screen for motor 1 and the right half for motor 2.
+- **Motor names**: name each motor yourself on the Toys tab (up to 7
+  letters). Lovense doesn't publish names for the motors, so they default to
+  "Motor 1" and "Motor 2".
+
+### Changed
+
+- With only one toy connected, Hold SELECT no longer stops on a separate
+  "All Toys" entry that controlled the same toy.
+
+### Not yet verified
+
+None of the two-motor features have been tried on a real two-motor toy or
+on a watch yet. In particular:
+
+- **Wi-Fi**: Lovense's Game Mode API documents no per-motor command. The app
+  sends `Vibrate1`/`Vibrate2`, and if Lovense Remote refuses it, falls back
+  to driving both motors together and says so by showing one level.
+- **Which motor is "1"** on each toy is not documented by Lovense either.
+- Feedback on either is very welcome; see "Help test" in the README.
+
 ## [1.3.1] - 2026-12-15
 
 Companion app only; the watch app is unchanged from 1.3.0.

@@ -16,7 +16,10 @@
 
 // AppMessage buffers, sized to what we actually send/receive rather than
 // app_message_open()'s platform maximum.
-#define APP_MESSAGE_INBOX_SIZE 128
+// Inbox is 256, not 128: the motor_labels setting is a string of up to ~100
+// characters ("dolce=Inner,Outer;edge=..."), which wouldn't fit beside the
+// dictionary header in 128 bytes.
+#define APP_MESSAGE_INBOX_SIZE 256
 #define APP_MESSAGE_OUTBOX_SIZE 128
 
 #define UI_STYLE_BASIC 0
@@ -37,6 +40,9 @@
 #define TOUCH_MODE_ACCEL 0
 #define TOUCH_MODE_TOUCHSCREEN 1
 #define TOUCH_MODE_OFF 2
+// Touchscreen, plus with a two-motor toy the left half of the screen swipes
+// motor 1 and the right half motor 2.
+#define TOUCH_MODE_MIXER 3
 
 // How the phone reaches the toy: Wi-Fi = PebbleKit JS -> Lovense Remote's
 // Game Mode; Bluetooth = the Android companion app talks to the toy directly.
@@ -63,13 +69,34 @@
 #define PERSIST_KEY_TOUCH_MODE 12
 #define PERSIST_KEY_AUTO_TIMEOUT 13
 #define PERSIST_KEY_LINK_MODE 14
+#define PERSIST_KEY_BOTH_MODE 15
+#define PERSIST_KEY_TZ_OFFSET 16
+#define PERSIST_KEY_GMT_24H 17
+#define PERSIST_KEY_MOTOR_LABELS 18
+#define PERSIST_KEY_DUAL_HINT_SHOWN 19
 
-#define TIP_DEFAULT_TEXT "Hold UP/DOWN: pattern\nHold SELECT: toy"
+// --- Two-motor toys (Dolce, Edge, Gemini, Hyphy) ---
+// The phone reports how many motors the current target can drive separately
+// (toy_motors). With 2, the watch keeps a level per motor plus a focus:
+// Both (UP/DOWN move both), Motor 1 or Motor 2. Hold SELECT steps Both ->
+// Motor 1 -> Motor 2 before moving on to the next toy. The watch owns both
+// levels and sends them with every command, so nothing shown can go stale.
+#define FOCUS_BOTH 0
+#define FOCUS_A 1
+#define FOCUS_B 2
+
+// What UP/DOWN do while the focus is Both (both_mode setting).
+#define BOTH_MODE_SAME 0 // default: both motors always match
+#define BOTH_MODE_GAP 1  // both move together, keeping any difference
+
+#define MOTOR_LABEL_MAX 7
+
 
 #define PATTERN_STEADY 0
 #define PATTERN_PULSE 1
 #define PATTERN_WAVE 2
-#define PATTERN_COUNT 3
+#define PATTERN_ALTERNATE 3 // two-motor targets only: the motors take turns
+#define PATTERN_COUNT 4
 
 #if defined(PBL_ROUND)
 #define BASIC_BAR_SIZE 26 // height of the bottom bar on round displays
@@ -94,10 +121,24 @@
 static const uint32_t HAPTIC_STEADY[] = { 100 };
 static const uint32_t HAPTIC_PULSE[] = { 100, 100, 100 };
 static const uint32_t HAPTIC_WAVE[] = { 100, 100, 100, 100, 100 };
+static const uint32_t HAPTIC_ALTERNATE[] = { 100, 100, 100, 100, 100, 100, 100 };
 static const VibePattern HAPTIC_PATTERNS[PATTERN_COUNT] = {
   { .durations = HAPTIC_STEADY, .num_segments = ARRAY_LENGTH(HAPTIC_STEADY) },
   { .durations = HAPTIC_PULSE, .num_segments = ARRAY_LENGTH(HAPTIC_PULSE) },
   { .durations = HAPTIC_WAVE, .num_segments = ARRAY_LENGTH(HAPTIC_WAVE) },
+  { .durations = HAPTIC_ALTERNATE, .num_segments = ARRAY_LENGTH(HAPTIC_ALTERNATE) },
+};
+
+// Focus changes use long (300ms) pulses so they can't be mistaken for the
+// short pattern buzzes above: Motor 1 = one long, Motor 2 = two long,
+// Both = long then short.
+static const uint32_t HAPTIC_FOCUS_BOTH[] = { 300, 150, 100 };
+static const uint32_t HAPTIC_FOCUS_A[] = { 300 };
+static const uint32_t HAPTIC_FOCUS_B[] = { 300, 150, 300 };
+static const VibePattern HAPTIC_FOCUS[3] = {
+  { .durations = HAPTIC_FOCUS_BOTH, .num_segments = ARRAY_LENGTH(HAPTIC_FOCUS_BOTH) },
+  { .durations = HAPTIC_FOCUS_A, .num_segments = ARRAY_LENGTH(HAPTIC_FOCUS_A) },
+  { .durations = HAPTIC_FOCUS_B, .num_segments = ARRAY_LENGTH(HAPTIC_FOCUS_B) },
 };
 
 static Window *s_window;
@@ -111,6 +152,7 @@ static TextLayer *s_status_layer;
 static Layer *s_pattern_layer; // vector glyph (Steady/Pulse/Wave), not text
 static TextLayer *s_tip_layer;
 static TextLayer *s_basic_toy_layer; // persistent "<toy name> - <battery>%" row
+static Layer *s_pair_layer; // two-motor readout, shown in place of s_intensity_layer
 static Layer *s_button_bar_layer; // vector-drawn chevrons/pause-play - no bitmaps, no ActionBarLayer
 
 // Discrete UI - looks like a plain analog or digital watchface (see
@@ -126,7 +168,8 @@ static Layer *s_frame_layer;
 static Layer *s_day_row_layer;    // 1d/rect only - reuses the one-layer-7-letters trick
 static Layer *s_status_row_layer; // both faces - "BT" label + status dot + battery, one layer
 static Layer *s_hands_layer;      // 1b only - ticks + hour/minute/level hands + cap
-static Layer *s_subdial_layer;    // 1d only - ring + ticks + needle + cap
+static Layer *s_subdial_layer;    // 1d only - ring + ticks + needle + cap (motor 1)
+static Layer *s_subdial_b_layer;  // 1d with a two-motor toy only - motor 2's sub-dial
 static Layer *s_register_layer;   // 1d/rect only - Steady/Pulse/Wave totalizer
 static TextLayer *s_time_layer;   // 1d only - digital "HH:MM"
 static TextLayer *s_date_layer;   // both faces - also doubles as the toy-name reveal target
@@ -147,6 +190,34 @@ static int s_battery_source = BATTERY_SOURCE_WATCH;
 static int s_secondary_display = SECONDARY_DISPLAY_DATE;
 static int s_toy_battery = -1; // 0-100, or -1 = unknown (not persisted - meaningless until resent)
 static int s_touch_mode = TOUCH_MODE_ACCEL; // Emery/Gabbro only - see TOUCH_MODE_*
+
+// Two-motor state - see FOCUS_*. s_intensity doubles as motor 1's level.
+static int s_level_b = 0;
+static int s_focus = FOCUS_BOTH;
+static int s_toy_motors = 1;
+static char s_toy_model[16] = "";
+static int s_both_mode = BOTH_MODE_SAME;
+static int s_tz_offset_minutes = 0; // second time zone for the GMT hand, minutes from UTC
+static bool s_gmt_24h = false;
+static char s_motor_labels[112] = ""; // "dolce=Inner,Outer;edge=Base,Tip" from settings
+static char s_label_a[MOTOR_LABEL_MAX + 1] = "";
+static char s_label_b[MOTOR_LABEL_MAX + 1] = "";
+static char s_reveal_text[32] = ""; // focus-change reveal, e.g. "Dolce 2" or "Inner"
+static char s_tip_text[48] = "";
+
+static bool is_dual(void) {
+  return s_toy_motors == 2;
+}
+
+static int clamp_level(int level) {
+  return level < 0 ? 0 : (level > MAX_INTENSITY ? MAX_INTENSITY : level);
+}
+
+// Patterns offered for the current target: Alternate only makes sense with
+// two motors.
+static int available_pattern_count(void) {
+  return is_dual() ? PATTERN_COUNT : PATTERN_COUNT - 1;
+}
 
 // Accelerometer mode: two knocks within ACCEL_DOUBLE_TAP_WINDOW_MS toggle
 // play/pause. A single knock just arms the window - shaking the watch
@@ -197,6 +268,7 @@ static PropertyAnimation *s_hint_card_anim = NULL;
 static char s_hint_card_text[140];
 static GPoint s_hint_touch_down_point;
 #define HINT_CARD_HEIGHT 54
+#define HINT_CARD_HEIGHT_ROUND 84
 #define HINT_CARD_ANIM_MS 220
 #define HINT_CARD_AUTO_DISMISS_MS 6000
 #define HINT_CARD_SWIPE_THRESHOLD_PX 15
@@ -221,6 +293,9 @@ static int s_swipe_intensity = 0;            // 0-MAX_INTENSITY, live during a d
 static uint8_t s_swipe_fade_progress = 255;  // 255 = fully visible, 0 = gone
 static Animation *s_swipe_fade_anim = NULL;
 static int s_swipe_last_sent = -1;           // last quantized value pushed via send_command_msg
+// Which motor(s) this drag sets: the focus, or in Mixer mode with a
+// two-motor toy, the half of the screen the finger went down on.
+static int s_swipe_target = FOCUS_BOTH;
 // Computed once in swipe_overlay_update_proc and reused by
 // swipe_overlay_white_update_proc, which lays out the exact same string in
 // the exact same font over the exact same bounds right after it - the white
@@ -254,6 +329,9 @@ static void cycle_pattern(int direction);
 static void apply_touch_mode(void);
 static void dismiss_gesture_hint_card(void);
 static void send_command_msg(const char *command, int intensity);
+static void send_command_levels(const char *command, int level_a, int level_b);
+static void show_hint_card_text(const char *text);
+static void rebuild_discrete_face(void);
 
 static void log_heap(const char *label) {
   APP_LOG(APP_LOG_LEVEL_INFO, "[heap] %s: free=%d used=%d",
@@ -365,6 +443,88 @@ static void recompute_basic_pattern_color(void) {
   s_basic_pattern_color = blend_colors(s_basic_accent_color, s_basic_text_color);
 }
 
+// --- Two-motor helpers ---
+
+// Copies the custom labels for the current toy model out of the settings
+// string "model=A,B;model=A,B" into s_label_a/s_label_b (empty = no custom
+// label). Parsed by hand - no libc string functions on this platform (see
+// the strtol note at the top of this file).
+static void resolve_motor_labels(void) {
+  s_label_a[0] = '\0';
+  s_label_b[0] = '\0';
+  if (!s_toy_model[0]) {
+    return;
+  }
+  const char *p = s_motor_labels;
+  while (*p) {
+    const char *m = s_toy_model;
+    const char *q = p;
+    while (*m && *q && *q != '=' && *q == *m) {
+      m++;
+      q++;
+    }
+    bool match = (*m == '\0' && *q == '=');
+    while (*q && *q != '=' && *q != ';') {
+      q++;
+    }
+    if (*q == '=') {
+      q++;
+      if (match) {
+        int i = 0;
+        while (*q && *q != ',' && *q != ';' && i < MOTOR_LABEL_MAX) {
+          s_label_a[i++] = *q++;
+        }
+        s_label_a[i] = '\0';
+        while (*q && *q != ',' && *q != ';') {
+          q++;
+        }
+        if (*q == ',') {
+          q++;
+          i = 0;
+          while (*q && *q != ';' && i < MOTOR_LABEL_MAX) {
+            s_label_b[i++] = *q++;
+          }
+          s_label_b[i] = '\0';
+        }
+        return;
+      }
+    }
+    while (*q && *q != ';') {
+      q++;
+    }
+    if (*q == ';') {
+      q++;
+    }
+    p = q;
+  }
+}
+
+// "Motor 1" / "Motor 2", or the custom label from settings.
+static void motor_label(int motor, char *buf, size_t size) {
+  const char *custom = (motor == FOCUS_B) ? s_label_b : s_label_a;
+  if (custom[0]) {
+    snprintf(buf, size, "%s", custom);
+  } else {
+    snprintf(buf, size, "Motor %d", motor == FOCUS_B ? 2 : 1);
+  }
+}
+
+// Basic's tip line names what the *next* Hold SELECT will do, so the
+// two-motor cycle teaches itself.
+static const char *current_tip_text(void) {
+  char next[16];
+  if (!is_dual() || s_focus == FOCUS_B) {
+    snprintf(next, sizeof(next), "toy");
+  } else {
+    motor_label(s_focus == FOCUS_BOTH ? FOCUS_A : FOCUS_B, next, sizeof(next));
+    if (next[0] == 'M') {
+      next[0] = 'm'; // "Hold SELECT: motor 1" reads better mid-sentence
+    }
+  }
+  snprintf(s_tip_text, sizeof(s_tip_text), "Hold UP/DOWN: pattern\nHold SELECT: %s", next);
+  return s_tip_text;
+}
+
 // --- Discrete-mode geometry helpers ---
 
 // angle is in TRIG_MAX_ANGLE-scaled units, 0 = straight up (12 o'clock),
@@ -425,8 +585,23 @@ static void draw_rotated_rect(GContext *ctx, GPoint pivot, int32_t angle,
     .x = (int16_t)(pivot.x + (s * far) / TRIG_MAX_RATIO),
     .y = (int16_t)(pivot.y - (c * far) / TRIG_MAX_RATIO),
   };
+  if (half_w == 0) {
+    // 1px wide (ticks and needles scaled down for the 144x168 watches): a
+    // filled path would have no area at all, so draw a plain line.
+    graphics_context_set_stroke_color(ctx, color);
+    graphics_context_set_stroke_width(ctx, 1);
+    graphics_draw_line(ctx, near_c, far_c);
+    return;
+  }
   int16_t perp_x = (int16_t)((c * half_w) / TRIG_MAX_RATIO);
   int16_t perp_y = (int16_t)((s * half_w) / TRIG_MAX_RATIO);
+  if (half_w == 1) {
+    // Truncating 1 * sin/cos gives 0 on both axes at any diagonal angle,
+    // which collapsed thin needles to nothing everywhere except 12, 3, 6
+    // and 9 o'clock. Round instead. Cardinal angles come out the same.
+    perp_x = (int16_t)((c + (c >= 0 ? TRIG_MAX_RATIO / 2 : -TRIG_MAX_RATIO / 2)) / TRIG_MAX_RATIO);
+    perp_y = (int16_t)((s + (s >= 0 ? TRIG_MAX_RATIO / 2 : -TRIG_MAX_RATIO / 2)) / TRIG_MAX_RATIO);
+  }
 
   // A single GPath, created once and reused for every rotated-rect draw
   // (ticks, hands, needles - up to ~15 calls per redraw, and this redraws
@@ -501,6 +676,16 @@ static void draw_pattern_glyph(GContext *ctx, GRect frame, GColor color, int pat
       };
       graphics_draw_line(ctx, prev, pt);
       prev = pt;
+    }
+  } else if (pattern == PATTERN_ALTERNATE) {
+    // Four dashes stepping high, low, high, low with no risers between them
+    // - "one motor, then the other" - which keeps it distinct from Pulse's
+    // connected square wave.
+    int16_t quarter = (int16_t)((2 * half_w) / 4);
+    for (int i = 0; i < 4; i++) {
+      int16_t x0 = (int16_t)(cx - half_w + i * quarter);
+      int16_t y = (int16_t)((i % 2 == 0) ? cy - half_h : cy + half_h);
+      graphics_draw_line(ctx, GPoint((int16_t)(x0 + 1), y), GPoint((int16_t)(x0 + quarter - 2), y));
     }
   } else { // PATTERN_STEADY
     graphics_draw_line(ctx, GPoint((int16_t)(cx - half_w), cy), GPoint((int16_t)(cx + half_w), cy));
@@ -624,6 +809,7 @@ static void analog_hands_update_proc(Layer *layer, GContext *ctx) {
   int16_t hour_hand_w = 8, hour_hand_len = 49;
   int16_t minute_hand_w = 8, minute_hand_len = 69;
   int16_t level_hand_w = 5, level_hand_len = 74;
+  int16_t gmt_w = 3, gmt_head = 12;
   int16_t cap_radius = 5;
 #elif defined(PBL_ROUND)
   int16_t quarter_w = 4, quarter_len = 10;
@@ -631,6 +817,7 @@ static void analog_hands_update_proc(Layer *layer, GContext *ctx) {
   int16_t hour_hand_w = 7, hour_hand_len = 36;
   int16_t minute_hand_w = 7, minute_hand_len = 51;
   int16_t level_hand_w = 4, level_hand_len = 55;
+  int16_t gmt_w = 2, gmt_head = 8;
   int16_t cap_radius = 4;
 #else
   int32_t k = cached_layout_scale_permille();
@@ -639,6 +826,7 @@ static void analog_hands_update_proc(Layer *layer, GContext *ctx) {
   int16_t hour_hand_w = emery_px(7, k), hour_hand_len = emery_px(39, k);
   int16_t minute_hand_w = emery_px(7, k), minute_hand_len = emery_px(55, k);
   int16_t level_hand_w = emery_px(4, k), level_hand_len = emery_px(60, k);
+  int16_t gmt_w = emery_px(3, k), gmt_head = emery_px(10, k);
   int16_t cap_radius = emery_px(4, k);
 #endif
 
@@ -677,6 +865,64 @@ static void analog_hands_update_proc(Layer *layer, GContext *ctx) {
   int32_t hour_angle = angle_for_fraction(hour12 * 60 + t->tm_min, 12 * 60);
   int32_t minute_angle = angle_for_fraction(t->tm_min, 60);
   draw_rotated_rect(ctx, center, hour_angle, hour_hand_w, 0, hour_hand_len, s_discrete_text_color);
+
+  // GMT hand (two-motor toys only): motor 2's level, styled like the
+  // second-time-zone hand on a travel watch - thin shaft, arrow tip reaching
+  // the tick ring. While idle it shows the second time zone from settings
+  // (UTC by default), the same way the level hand falls back to real
+  // seconds, so at rest the face is a genuine dual-time watch. Drawn
+  // between the hour and minute hands, as on a real GMT watch.
+  if (is_dual()) {
+    int32_t gmt_angle;
+    if (s_idle) {
+      // time() is UTC on SDK 3+; the phone sends the zone's offset. Done by
+      // hand (no gmtime) to stay off libc time conversions entirely.
+      int32_t zone_secs = (int32_t)((time(NULL) + (time_t)s_tz_offset_minutes * 60) % 86400);
+      if (zone_secs < 0) {
+        zone_secs += 86400;
+      }
+      gmt_angle = s_gmt_24h ? angle_for_fraction(zone_secs, 86400)
+                            : angle_for_fraction(zone_secs % 43200, 43200);
+    } else {
+      gmt_angle = angle_for_fraction(s_level_b, 20);
+    }
+    bool gmt_lit = s_active && s_focus != FOCUS_A;
+    GColor gmt_color = gmt_lit ? s_discrete_active_color : s_discrete_muted_color;
+    int16_t shaft_w = gmt_w;
+#if !defined(PBL_COLOR)
+    // No colour to show focus on 1-bit screens: the focused hand gets thicker.
+    if (s_focus == FOCUS_B) {
+      shaft_w = (int16_t)(gmt_w + 1);
+    }
+    gmt_color = s_discrete_text_color;
+#endif
+    int16_t reach = (int16_t)(tick_radius - 2);
+    int16_t shaft_len = (int16_t)(reach - gmt_head);
+    // 1px outline in the face colour keeps it readable where it crosses the hour hand.
+    draw_rotated_rect(ctx, center, gmt_angle, (int16_t)(shaft_w + 2), 0, shaft_len, s_discrete_bg_color);
+    draw_rotated_rect(ctx, center, gmt_angle, shaft_w, 0, shaft_len, gmt_color);
+    static GPoint s_head_points[3];
+    static GPath *s_head_path = NULL;
+    if (!s_head_path) {
+      GPathInfo info = { .num_points = 3, .points = s_head_points };
+      s_head_path = gpath_create(&info);
+    }
+    int32_t sn = sin_lookup(gmt_angle);
+    int32_t cs = cos_lookup(gmt_angle);
+    int16_t half = (int16_t)(gmt_head / 2);
+    GPoint tip = { (int16_t)(center.x + (sn * reach) / TRIG_MAX_RATIO),
+                   (int16_t)(center.y - (cs * reach) / TRIG_MAX_RATIO) };
+    GPoint base = { (int16_t)(center.x + (sn * shaft_len) / TRIG_MAX_RATIO),
+                    (int16_t)(center.y - (cs * shaft_len) / TRIG_MAX_RATIO) };
+    s_head_points[0] = tip;
+    s_head_points[1] = GPoint((int16_t)(base.x + (cs * half) / TRIG_MAX_RATIO),
+                              (int16_t)(base.y + (sn * half) / TRIG_MAX_RATIO));
+    s_head_points[2] = GPoint((int16_t)(base.x - (cs * half) / TRIG_MAX_RATIO),
+                              (int16_t)(base.y - (sn * half) / TRIG_MAX_RATIO));
+    graphics_context_set_fill_color(ctx, gmt_color);
+    gpath_draw_filled(ctx, s_head_path);
+  }
+
   draw_rotated_rect(ctx, center, minute_angle, minute_hand_w, 0, minute_hand_len, s_discrete_text_color);
 
   // Rounded tips: a filled circle at each hand's far end, same radius as its
@@ -703,7 +949,8 @@ static void analog_hands_update_proc(Layer *layer, GContext *ctx) {
   int32_t level_angle = s_idle
     ? angle_for_fraction(t->tm_sec, 60)
     : angle_for_fraction(s_intensity, 20); // level*18deg == level/20 of a full turn
-  GColor level_color = s_active ? s_discrete_active_color : s_discrete_muted_color;
+  bool level_lit = s_active && (!is_dual() || s_focus != FOCUS_B);
+  GColor level_color = level_lit ? s_discrete_active_color : s_discrete_muted_color;
   draw_rotated_rect(ctx, center, level_angle, level_hand_w, 0, level_hand_len, level_color);
 
   graphics_context_set_fill_color(ctx, s_discrete_text_color);
@@ -712,7 +959,9 @@ static void analog_hands_update_proc(Layer *layer, GContext *ctx) {
 
 // --- Face 1d: Chrono sub-dial ---
 
-static void chrono_subdial_update_proc(Layer *layer, GContext *ctx) {
+// One chronograph sub-dial showing `level`. `lit` is whether this dial's
+// motor is in focus (always true for a single-motor toy).
+static void draw_subdial(Layer *layer, GContext *ctx, int level, bool lit) {
   GRect bounds = layer_get_bounds(layer);
   GPoint center = grect_center_point(&bounds);
   int16_t ring_radius = bounds.size.w / 2;
@@ -741,11 +990,18 @@ static void chrono_subdial_update_proc(Layer *layer, GContext *ctx) {
   // Ring: muted whenever not vibrating (paused, at any level), active while
   // vibrating - matches the spec's "muted when paused/level0" (both cases
   // read the same on the ring, unlike the needle which distinguishes them).
-  GColor ring_color = s_active ? s_discrete_active_color : s_discrete_muted_color;
-  GColor needle_color = s_active
+  bool active_here = s_active && lit;
+  GColor ring_color = active_here ? s_discrete_active_color : s_discrete_muted_color;
+  GColor needle_color = active_here
     ? s_discrete_active_color
-    : (s_intensity == 0 ? s_discrete_muted_color : s_discrete_text_color);
-  GColor cap_color = (s_intensity == 0) ? s_discrete_muted_color : s_discrete_text_color;
+    : (level == 0 ? s_discrete_muted_color : s_discrete_text_color);
+  GColor cap_color = (level == 0) ? s_discrete_muted_color : s_discrete_text_color;
+#if !defined(PBL_COLOR)
+  // 1-bit screens: show focus with a heavier ring instead of colour.
+  if (is_dual() && lit && s_focus != FOCUS_BOTH) {
+    ring_stroke = (uint8_t)(ring_stroke + 1);
+  }
+#endif
 
   graphics_context_set_stroke_color(ctx, ring_color);
   graphics_context_set_stroke_width(ctx, ring_stroke);
@@ -769,20 +1025,29 @@ static void chrono_subdial_update_proc(Layer *layer, GContext *ctx) {
   // hand): Digital's main clock always shows real HH:MM:SS now, so the
   // sub-dial doesn't need to also pretend to be an ordinary chronograph at
   // rest.
-  int32_t needle_angle = angle_for_fraction(s_intensity, 20);
+  int32_t needle_angle = angle_for_fraction(level, 20);
   draw_rotated_rect(ctx, center, needle_angle, needle_w, 0, needle_len, needle_color);
 
   graphics_context_set_fill_color(ctx, cap_color);
   graphics_fill_circle(ctx, center, cap_radius);
 }
 
+// Motor 1 (or the only motor) - the left dial when there are two.
+static void chrono_subdial_update_proc(Layer *layer, GContext *ctx) {
+  draw_subdial(layer, ctx, s_intensity, !is_dual() || s_focus != FOCUS_B);
+}
+
+// Motor 2 - the right dial, two-motor toys only.
+static void chrono_subdial_b_update_proc(Layer *layer, GContext *ctx) {
+  draw_subdial(layer, ctx, s_level_b, s_focus != FOCUS_A);
+}
+
 // Shared between drawing and touch hit-testing (handle_pattern_long_press)
 // so the two can never drift apart - "the column you can press" and "the
 // column that's drawn there" are computed by the same formula.
 static int16_t pattern_register_col_x(int16_t bounds_w, int16_t col_w, int index) {
-  return (index == 0) ? 0
-       : (index == PATTERN_COUNT - 1) ? (int16_t)(bounds_w - col_w)
-       : (int16_t)((bounds_w - col_w) / 2);
+  int count = available_pattern_count();
+  return (int16_t)(((int32_t)(bounds_w - col_w) * index) / (count - 1));
 }
 
 #if !defined(PBL_ROUND)
@@ -800,9 +1065,9 @@ static void pattern_register_update_proc(Layer *layer, GContext *ctx) {
   int16_t gap = emery_px(2, k);
   int16_t glyph_h = emery_px(10, k);
 
-  bool any_selected = s_intensity > 0;
+  bool any_selected = s_intensity > 0 || (is_dual() && s_level_b > 0);
 
-  for (int i = 0; i < PATTERN_COUNT; i++) {
+  for (int i = 0; i < available_pattern_count(); i++) {
     bool selected = any_selected && (i == s_pattern);
     GColor color = selected ? s_discrete_text_color : s_discrete_muted_color;
     int16_t col_x = pattern_register_col_x(bounds.size.w, col_w, i);
@@ -871,19 +1136,19 @@ static void toy_display_timeout_handler(void *data) {
     text_layer_set_text(s_date_layer, s_date_text);
   }
   if (s_tip_layer) {
-    text_layer_set_text(s_tip_layer, TIP_DEFAULT_TEXT);
+    text_layer_set_text(s_tip_layer, current_tip_text());
   }
 }
 
-static void show_toy_name_briefly(void) {
+static void show_text_briefly(const char *text) {
   // Discrete mode has no dedicated toy-reveal element in the new layouts
   // (the design spec's mockups don't include one) - reuses the date layer
   // for the same brief-reveal-then-restore behavior the original face had.
   if (s_date_layer) {
-    text_layer_set_text(s_date_layer, s_toy_name);
+    text_layer_set_text(s_date_layer, text);
   }
   if (s_tip_layer) {
-    text_layer_set_text(s_tip_layer, s_toy_name);
+    text_layer_set_text(s_tip_layer, text);
   }
   if (s_toy_display_timer) {
     app_timer_cancel(s_toy_display_timer);
@@ -892,7 +1157,99 @@ static void show_toy_name_briefly(void) {
   update_basic_toy_row();
 }
 
+static void show_toy_name_briefly(void) {
+  show_text_briefly(s_toy_name);
+}
+
+// Brief reveal after a focus change: "Dolce 2", or the custom label alone.
+static void show_focus_briefly(void) {
+  if (s_focus == FOCUS_BOTH) {
+    snprintf(s_reveal_text, sizeof(s_reveal_text), "%s", s_toy_name);
+  } else {
+    const char *custom = (s_focus == FOCUS_B) ? s_label_b : s_label_a;
+    if (custom[0]) {
+      snprintf(s_reveal_text, sizeof(s_reveal_text), "%s", custom);
+    } else {
+      snprintf(s_reveal_text, sizeof(s_reveal_text), "%s %d", s_toy_name, s_focus == FOCUS_B ? 2 : 1);
+    }
+  }
+  show_text_briefly(s_reveal_text);
+}
+
 // --- Basic UI drawing ---
+
+// Two-motor readout for Basic: a figure, a level bar and a label per motor.
+// The focused motor gets the large figure and a solid accent bar; the other
+// stays readable but smaller and muted. On Both, the two figures are the
+// same size with a link mark between them. One layer for the whole pair
+// (not 6 TextLayers) to keep memory down on the original Pebble.
+static void pair_update_proc(Layer *layer, GContext *ctx) {
+  GRect bounds = layer_get_bounds(layer);
+  bool narrow = bounds.size.w < 150;
+  GFont big = fonts_get_system_font(narrow ? FONT_KEY_LECO_32_BOLD_NUMBERS : FONT_KEY_LECO_36_BOLD_NUMBERS);
+  GFont small = fonts_get_system_font(narrow ? FONT_KEY_LECO_20_BOLD_NUMBERS : FONT_KEY_LECO_26_BOLD_NUMBERS_AM_PM);
+  GFont label_font = fonts_get_system_font(FONT_KEY_GOTHIC_14);
+  GColor muted = blend_colors(s_basic_bg_color, s_basic_text_color);
+  int16_t col_w = (int16_t)(bounds.size.w / 2);
+  int16_t num_h = narrow ? 34 : 40;
+  int16_t bar_y = (int16_t)(num_h + 2);
+  int16_t bar_w = (int16_t)(col_w - (narrow ? 14 : 24));
+
+  for (int m = 0; m < 2; m++) {
+    int motor = (m == 0) ? FOCUS_A : FOCUS_B;
+    int level = (m == 0) ? s_intensity : s_level_b;
+    bool on = (s_focus == FOCUS_BOTH) || (s_focus == motor);
+    int16_t x = (int16_t)(m * col_w);
+
+    char num[4];
+    snprintf(num, sizeof(num), "%d", level);
+    GFont font = on ? big : small;
+    GSize size = graphics_text_layout_get_content_size(num, font, GRect(x, 0, col_w, num_h),
+                                                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter);
+    int16_t text_y = (int16_t)(num_h - size.h - 2);
+    GRect num_rect = GRect(x, text_y, col_w, size.h + 4);
+#if !defined(PBL_COLOR)
+    if (on && s_focus != FOCUS_BOTH) {
+      // 1-bit screens: focus is an inverted box rather than a colour.
+      graphics_context_set_fill_color(ctx, s_basic_text_color);
+      graphics_fill_rect(ctx, GRect((int16_t)(x + (col_w - size.w) / 2 - 5), (int16_t)(text_y + 2),
+                                    (int16_t)(size.w + 10), (int16_t)(size.h + 2)), 4, GCornersAll);
+      graphics_context_set_text_color(ctx, s_basic_bg_color);
+    } else {
+      graphics_context_set_text_color(ctx, on ? s_basic_text_color : muted);
+    }
+#else
+    graphics_context_set_text_color(ctx, on ? s_basic_text_color : muted);
+#endif
+    graphics_draw_text(ctx, num, font, num_rect, GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+
+    int16_t bx = (int16_t)(x + (col_w - bar_w) / 2);
+    int16_t bh = on ? 4 : 2;
+    graphics_context_set_fill_color(ctx, muted);
+    graphics_fill_rect(ctx, GRect(bx, (int16_t)(bar_y + bh / 2), bar_w, 1), 0, GCornerNone);
+    int16_t fill_w = (int16_t)((bar_w * level) / MAX_INTENSITY);
+    if (fill_w > 0) {
+      graphics_context_set_fill_color(ctx, on ? s_basic_accent_color : muted);
+      graphics_fill_rect(ctx, GRect(bx, bar_y, fill_w, bh), 1, GCornersAll);
+    }
+
+    char label[16];
+    motor_label(motor, label, sizeof(label));
+    graphics_context_set_text_color(ctx, on ? s_basic_text_color : muted);
+    graphics_draw_text(ctx, label, label_font, GRect(x, (int16_t)(bar_y + 4), col_w, 18),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+  }
+
+  if (s_focus == FOCUS_BOTH) {
+    // Link mark: two interlocking rounded links between the figures.
+    int16_t cx = col_w;
+    int16_t cy = (int16_t)(num_h / 2 + 2);
+    graphics_context_set_stroke_color(ctx, s_basic_accent_color);
+    graphics_context_set_stroke_width(ctx, 2);
+    graphics_draw_round_rect(ctx, GRect((int16_t)(cx - 9), (int16_t)(cy - 4), 11, 8), 4);
+    graphics_draw_round_rect(ctx, GRect((int16_t)(cx - 2), (int16_t)(cy - 4), 11, 8), 4);
+  }
+}
 
 static void pattern_glyph_update_proc(Layer *layer, GContext *ctx) {
   GRect bounds = layer_get_bounds(layer);
@@ -988,6 +1345,7 @@ static void apply_basic_colors(void) {
   text_layer_set_text_color(s_tip_layer, s_basic_pattern_color);
   text_layer_set_text_color(s_basic_toy_layer, s_basic_text_color);
   layer_mark_dirty(s_pattern_layer); // reads s_basic_pattern_color itself on redraw
+  layer_mark_dirty(s_pair_layer);
   layer_mark_dirty(s_button_bar_layer);
 }
 
@@ -1030,6 +1388,14 @@ static void update_basic_display(void) {
   static char intensity_buf[16];
   snprintf(intensity_buf, sizeof(intensity_buf), "%d", s_intensity);
   text_layer_set_text(s_intensity_layer, intensity_buf);
+  if (s_pair_layer) {
+    // Only one of the two readouts shows: the pair for a two-motor toy (and
+    // never while a swipe is hiding the readouts - see set_basic_readouts_hidden).
+    bool readouts_hidden = layer_get_hidden(text_layer_get_layer(s_status_layer));
+    layer_set_hidden(text_layer_get_layer(s_intensity_layer), readouts_hidden || is_dual());
+    layer_set_hidden(s_pair_layer, readouts_hidden || !is_dual());
+    layer_mark_dirty(s_pair_layer);
+  }
   text_layer_set_text(s_status_layer, s_active ? "VIBRATING" : "PAUSED");
   layer_mark_dirty(s_pattern_layer);
   layer_mark_dirty(s_button_bar_layer);
@@ -1069,6 +1435,9 @@ static void update_discrete_display(void) {
   } else {
     if (s_subdial_layer) {
       layer_mark_dirty(s_subdial_layer);
+    }
+    if (s_subdial_b_layer) {
+      layer_mark_dirty(s_subdial_b_layer);
     }
     if (s_register_layer) {
       layer_mark_dirty(s_register_layer);
@@ -1270,7 +1639,10 @@ static void reset_idle_timer(void) {
   arm_auto_timeout_timers();
 }
 
-static void send_command_msg(const char *command, int intensity) {
+// level_a drives motor 1 (or the whole toy), level_b motor 2. A one-motor
+// target ignores level_b; it's sent anyway so both phone sides read one
+// shape of message.
+static void send_command_levels(const char *command, int level_a, int level_b) {
   DictionaryIterator *iter;
   AppMessageResult result = app_message_outbox_begin(&iter);
   if (result != APP_MSG_OK) {
@@ -1279,7 +1651,9 @@ static void send_command_msg(const char *command, int intensity) {
   }
 
   dict_write_cstring(iter, MESSAGE_KEY_command, command);
-  dict_write_int32(iter, MESSAGE_KEY_intensity, intensity);
+  dict_write_int32(iter, MESSAGE_KEY_intensity, level_a);
+  dict_write_int32(iter, MESSAGE_KEY_level_b, level_b);
+  dict_write_int32(iter, MESSAGE_KEY_motor_focus, s_focus);
   dict_write_int32(iter, MESSAGE_KEY_pattern, s_pattern);
   dict_write_int32(iter, MESSAGE_KEY_link_mode, s_link_mode);
 
@@ -1289,16 +1663,64 @@ static void send_command_msg(const char *command, int intensity) {
   }
 }
 
+// Sends motor 1 at `intensity` and motor 2 at its own level (or the same
+// level when the target has one motor).
+static void send_command_msg(const char *command, int intensity) {
+  send_command_levels(command, intensity, is_dual() ? s_level_b : intensity);
+}
+
+// Sends the current levels as "vibrate" while playing, else "ping" so every
+// press still gets a connectivity check.
+static void send_current_levels(void) {
+  send_command_msg(s_active ? "vibrate" : "ping", s_intensity);
+}
+
+// UP/DOWN: moves whichever motor(s) the focus names. On Both, the default
+// keeps the motors matched; "keep the gap" moves both by the same step and
+// stops at the ends so the difference survives.
+static void adjust_levels(int delta) {
+  if (!is_dual() || s_focus == FOCUS_A) {
+    s_intensity = clamp_level(s_intensity + delta);
+  } else if (s_focus == FOCUS_B) {
+    s_level_b = clamp_level(s_level_b + delta);
+  } else if (s_both_mode == BOTH_MODE_GAP) {
+    int hi = s_intensity > s_level_b ? s_intensity : s_level_b;
+    int lo = s_intensity < s_level_b ? s_intensity : s_level_b;
+    if (delta > 0 && hi + delta > MAX_INTENSITY) {
+      delta = MAX_INTENSITY - hi;
+    } else if (delta < 0 && lo + delta < 0) {
+      delta = -lo;
+    }
+    s_intensity += delta;
+    s_level_b += delta;
+  } else {
+    s_intensity = clamp_level(s_intensity + delta);
+    s_level_b = s_intensity;
+  }
+}
+
+// The pair of levels a swipe to `value` gives for `target`, worked out from
+// the committed levels without changing them (the drag is only committed on
+// liftoff).
+static void levels_for_swipe(int value, int target, int *a, int *b) {
+  int saved_a = s_intensity, saved_b = s_level_b, saved_focus = s_focus;
+  s_focus = target;
+  int base = (is_dual() && target == FOCUS_B) ? s_level_b : s_intensity;
+  adjust_levels(value - base);
+  *a = s_intensity;
+  *b = is_dual() ? s_level_b : s_intensity;
+  s_intensity = saved_a;
+  s_level_b = saved_b;
+  s_focus = saved_focus;
+}
+
 static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
   if (s_hint_card_visible) {
     dismiss_gesture_hint_card();
     return;
   }
   reset_idle_timer();
-  s_intensity += STEP;
-  if (s_intensity > MAX_INTENSITY) {
-    s_intensity = MAX_INTENSITY;
-  }
+  adjust_levels(STEP);
   // update_display() -> update_discrete_display() already marks the
   // relevant layer (hands_layer for Analog, subdial/register for Chrono)
   // dirty, which is all a level-only change needs - it reads s_intensity
@@ -1313,11 +1735,7 @@ static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
   // Only push to the toy live if we're currently active. While paused this
   // just updates the level that resume will use - but we still ping the
   // phone so every button press gets a connectivity check.
-  if (s_active) {
-    send_command_msg("vibrate", s_intensity);
-  } else {
-    send_command_msg("ping", s_intensity);
-  }
+  send_current_levels();
 }
 
 static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
@@ -1326,18 +1744,11 @@ static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
     return;
   }
   reset_idle_timer();
-  s_intensity -= STEP;
-  if (s_intensity < 0) {
-    s_intensity = 0;
-  }
+  adjust_levels(-STEP);
   // See up_click_handler's comment - update_display() alone is sufficient
   // for a level-only change.
   update_display();
-  if (s_active) {
-    send_command_msg("vibrate", s_intensity);
-  } else {
-    send_command_msg("ping", s_intensity);
-  }
+  send_current_levels();
 }
 
 static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
@@ -1376,7 +1787,10 @@ static void select_pattern(int pattern) {
 }
 
 static void cycle_pattern(int direction) {
-  select_pattern((s_pattern + direction + PATTERN_COUNT) % PATTERN_COUNT);
+  // Alternate is only offered while a two-motor toy is the target.
+  int count = available_pattern_count();
+  int current = s_pattern < count ? s_pattern : 0;
+  select_pattern((current + direction + count) % count);
 }
 
 #if defined(PBL_TOUCH)
@@ -1430,7 +1844,7 @@ static void handle_pattern_long_press(GPoint point) {
     GRect register_frame = layer_get_frame(s_register_layer);
     int32_t k = cached_layout_scale_permille();
     int16_t col_w = emery_px(26, k);
-    for (int i = 0; i < PATTERN_COUNT; i++) {
+    for (int i = 0; i < available_pattern_count(); i++) {
       int16_t col_x = pattern_register_col_x(register_frame.size.w, col_w, i);
       GRect col_rect = GRect((int16_t)(register_frame.origin.x + col_x), register_frame.origin.y,
                               col_w, register_frame.size.h);
@@ -1488,6 +1902,14 @@ static void swipe_overlay_update_proc(Layer *layer, GContext *ctx) {
   // s_swipe_number_white_layer (a child, drawn after/on top of this) redraws
   // the same glyph in white, clipped to just the portion over the wash.
   graphics_context_set_text_color(ctx, text_color);
+  if (is_dual() && s_swipe_target != FOCUS_BOTH) {
+    // Names the motor this drag sets, just above the number.
+    char label[16];
+    motor_label(s_swipe_target, label, sizeof(label));
+    graphics_draw_text(ctx, label, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
+                       GRect(bounds.origin.x, text_y - 24, bounds.size.w, 22),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+  }
   graphics_draw_text(ctx, level_buf, num_font, GRect(bounds.origin.x, text_y, bounds.size.w, text_size.h),
                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
 
@@ -1545,7 +1967,10 @@ static void set_basic_readouts_hidden(bool hidden) {
     return;
   }
   if (s_intensity_layer) {
-    layer_set_hidden(text_layer_get_layer(s_intensity_layer), hidden);
+    layer_set_hidden(text_layer_get_layer(s_intensity_layer), hidden || is_dual());
+  }
+  if (s_pair_layer) {
+    layer_set_hidden(s_pair_layer, hidden || !is_dual());
   }
   if (s_status_layer) {
     layer_set_hidden(text_layer_get_layer(s_status_layer), hidden);
@@ -1587,6 +2012,11 @@ static void touch_handler(const TouchEvent *event, void *context) {
     case TouchEvent_Touchdown:
       s_touch_down_point = GPoint(event->x, event->y);
       s_touch_moved = false;
+      s_swipe_target = s_focus;
+      if (s_touch_mode == TOUCH_MODE_MIXER && is_dual()) {
+        GRect screen = layer_get_bounds(window_get_root_layer(s_window));
+        s_swipe_target = (event->x < screen.size.w / 2) ? FOCUS_A : FOCUS_B;
+      }
       s_touch_long_press_fired = false;
       if (s_touch_long_press_timer) {
         app_timer_cancel(s_touch_long_press_timer);
@@ -1646,11 +2076,9 @@ static void touch_handler(const TouchEvent *event, void *context) {
       }
       if (quantized != s_swipe_last_sent) {
         s_swipe_last_sent = quantized;
-        if (s_active) {
-          send_command_msg("vibrate", quantized);
-        } else {
-          send_command_msg("ping", quantized);
-        }
+        int a, b;
+        levels_for_swipe(quantized, s_swipe_target, &a, &b);
+        send_command_levels(s_active ? "vibrate" : "ping", a, b);
       }
       break;
     }
@@ -1662,16 +2090,20 @@ static void touch_handler(const TouchEvent *event, void *context) {
       }
       if (s_touch_moved && s_swipe_last_sent >= 0) {
         // This drag was driving the swipe overlay - commit the live value
-        // as the real intensity and let the wash fade out.
-        s_intensity = s_swipe_intensity;
+        // as the real level(s) and let the wash fade out. A Mixer drag on
+        // one half also moves the focus to that motor, so the buttons carry
+        // on where the finger left off.
+        int a, b;
+        levels_for_swipe(s_swipe_intensity, s_swipe_target, &a, &b);
+        s_intensity = a;
+        s_level_b = b;
+        if (is_dual() && s_swipe_target != s_focus) {
+          s_focus = s_swipe_target;
+        }
         update_display();
         refresh_discrete_time();
-        if (s_active) {
-          send_command_msg("vibrate", s_intensity);
-        } else {
-          send_command_msg("ping", s_intensity);
-        }
-        if (s_intensity >= MAX_INTENSITY) {
+        send_current_levels();
+        if (s_swipe_intensity >= MAX_INTENSITY) {
           vibes_short_pulse();
         }
         trigger_swipe_fade();
@@ -1697,7 +2129,7 @@ static void apply_touch_mode(void) {
   touch_service_unsubscribe();
   if (s_touch_mode == TOUCH_MODE_ACCEL) {
     accel_tap_service_subscribe(tap_handler);
-  } else if (s_touch_mode == TOUCH_MODE_TOUCHSCREEN) {
+  } else if (s_touch_mode == TOUCH_MODE_TOUCHSCREEN || s_touch_mode == TOUCH_MODE_MIXER) {
     touch_service_subscribe(touch_handler, NULL);
   }
   // TOUCH_MODE_OFF: leave both unsubscribed - buttons only.
@@ -1714,8 +2146,9 @@ static void hint_card_update_proc(Layer *layer, GContext *ctx) {
   graphics_context_set_fill_color(ctx, GColorBlack);
   graphics_fill_rect(ctx, bounds, 10, GCornersAll);
   graphics_context_set_text_color(ctx, GColorWhite);
-  GRect text_rect = GRect(bounds.origin.x + 12, bounds.origin.y + 6,
-                           bounds.size.w - 24, bounds.size.h - 12);
+  int16_t pad = PBL_IF_ROUND_ELSE(8, 12);
+  GRect text_rect = GRect(bounds.origin.x + pad, bounds.origin.y + 6,
+                           bounds.size.w - 2 * pad, bounds.size.h - 12);
   graphics_draw_text(ctx, s_hint_card_text, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
                       text_rect, GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
 }
@@ -1728,6 +2161,9 @@ static void set_hint_card_text_for_mode(int mode) {
       break;
     case TOUCH_MODE_TOUCHSCREEN:
       text = "Double-tap: pause/resume. Long-press: change pattern. Swipe: set intensity.";
+      break;
+    case TOUCH_MODE_MIXER:
+      text = "Swipe left half: motor 1. Right half: motor 2. Double-tap: pause/resume.";
       break;
     default: // TOUCH_MODE_OFF
       text = "Buttons only.";
@@ -1776,11 +2212,28 @@ static void hint_touch_handler(const TouchEvent *event, void *context) {
 }
 #endif
 
-static void show_gesture_hint_card(int mode) {
+// Where the hint card sits when shown (or, with shown false, just above the
+// screen to slide in from). Round screens get a narrower, lower, taller
+// card so the text clears the curved edge.
+static GRect hint_card_frame(GRect bounds, bool shown) {
+#if defined(PBL_ROUND)
+  int16_t inset = (int16_t)(bounds.size.w / 6 + 4);
+  int16_t h = HINT_CARD_HEIGHT_ROUND;
+  int16_t y = shown ? (int16_t)(bounds.size.h / 8) : (int16_t)-h;
+  return GRect(inset, y, (int16_t)(bounds.size.w - 2 * inset), h);
+#else
+  return GRect(0, shown ? 0 : -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT);
+#endif
+}
+
+static void show_hint_card_text(const char *text) {
   if (!s_hint_card_layer) {
     return;
   }
-  set_hint_card_text_for_mode(mode);
+  if (text != s_hint_card_text) {
+    strncpy(s_hint_card_text, text, sizeof(s_hint_card_text) - 1);
+    s_hint_card_text[sizeof(s_hint_card_text) - 1] = '\0';
+  }
   hint_card_anim_teardown();
   if (s_hint_card_dismiss_timer) {
     app_timer_cancel(s_hint_card_dismiss_timer);
@@ -1792,8 +2245,8 @@ static void show_gesture_hint_card(int mode) {
   layer_mark_dirty(s_hint_card_layer);
 
   GRect bounds = layer_get_bounds(window_layer);
-  GRect from = GRect(0, -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT);
-  GRect to = GRect(0, 0, bounds.size.w, HINT_CARD_HEIGHT);
+  GRect from = hint_card_frame(bounds, false);
+  GRect to = hint_card_frame(bounds, true);
   s_hint_card_anim = property_animation_create_layer_frame(s_hint_card_layer, &from, &to);
   animation_set_duration((Animation *)s_hint_card_anim, HINT_CARD_ANIM_MS);
   AnimationHandlers handlers = { .stopped = hint_card_anim_stopped };
@@ -1807,6 +2260,11 @@ static void show_gesture_hint_card(int mode) {
   touch_service_unsubscribe();
   touch_service_subscribe(hint_touch_handler, NULL);
 #endif
+}
+
+static void show_gesture_hint_card(int mode) {
+  set_hint_card_text_for_mode(mode);
+  show_hint_card_text(s_hint_card_text);
 }
 
 static void dismiss_gesture_hint_card(void) {
@@ -1823,7 +2281,7 @@ static void dismiss_gesture_hint_card(void) {
   Layer *window_layer = window_get_root_layer(s_window);
   GRect bounds = layer_get_bounds(window_layer);
   GRect from = layer_get_frame(s_hint_card_layer);
-  GRect to = GRect(0, -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT);
+  GRect to = hint_card_frame(bounds, false);
   s_hint_card_anim = property_animation_create_layer_frame(s_hint_card_layer, &from, &to);
   animation_set_duration((Animation *)s_hint_card_anim, HINT_CARD_ANIM_MS);
   AnimationHandlers handlers = { .stopped = hint_card_anim_stopped };
@@ -1862,6 +2320,26 @@ static void select_long_click_handler(ClickRecognizerRef recognizer, void *conte
     return;
   }
   reset_idle_timer();
+  if (is_dual() && s_focus != FOCUS_B) {
+    // Two-motor toy: step the focus Both -> Motor 1 -> Motor 2 on the watch
+    // before moving on to the next toy. Nothing on the toy changes, so the
+    // phone only gets the usual connectivity ping (which carries the focus).
+    s_focus = (s_focus == FOCUS_BOTH) ? FOCUS_A : FOCUS_B;
+    vibes_enqueue_custom_pattern(HAPTIC_FOCUS[s_focus]);
+    show_focus_briefly();
+    update_display();
+    send_current_levels();
+    return;
+  }
+  // Leaving the last motor (or a one-motor toy): back to Both for whichever
+  // toy comes next, with both motors at the level that was being driven, so
+  // the next target starts from one predictable level.
+  if (is_dual() && s_focus == FOCUS_B) {
+    s_intensity = s_level_b;
+  }
+  s_focus = FOCUS_BOTH;
+  s_level_b = s_intensity;
+  update_display();
   // Ask the phone to cycle to the next toy (or "All Toys"). It replies with
   // the new selection's name via MESSAGE_KEY_toy_name.
   send_command_msg("next_toy", s_intensity);
@@ -1923,6 +2401,12 @@ static void build_basic_ui(Layer *window_layer, GRect bounds) {
   text_layer_set_text(s_intensity_layer, "0");
   layer_add_child(s_basic_container, text_layer_get_layer(s_intensity_layer));
 
+  // Same slot as the single figure, a little taller for the bars and labels.
+  s_pair_layer = layer_create(GRect(content_x, content_h / 2 - 66, basic_width, 62));
+  layer_set_update_proc(s_pair_layer, pair_update_proc);
+  layer_set_hidden(s_pair_layer, true);
+  layer_add_child(s_basic_container, s_pair_layer);
+
   s_status_layer = text_layer_create(GRect(content_x, content_h / 2 - 6, basic_width, 26));
   text_layer_set_background_color(s_status_layer, GColorClear);
   text_layer_set_font(s_status_layer, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
@@ -1956,7 +2440,7 @@ static void build_basic_ui(Layer *window_layer, GRect bounds) {
   text_layer_set_background_color(s_tip_layer, GColorClear);
   text_layer_set_font(s_tip_layer, fonts_get_system_font(FONT_KEY_GOTHIC_14));
   text_layer_set_text_alignment(s_tip_layer, GTextAlignmentCenter);
-  text_layer_set_text(s_tip_layer, TIP_DEFAULT_TEXT);
+  text_layer_set_text(s_tip_layer, current_tip_text());
   layer_add_child(s_basic_container, text_layer_get_layer(s_tip_layer));
 
 #if defined(PBL_ROUND)
@@ -1981,6 +2465,8 @@ static void teardown_basic_ui(void) {
   battery_state_service_unsubscribe();
   text_layer_destroy(s_intensity_layer);
   s_intensity_layer = NULL;
+  layer_destroy(s_pair_layer);
+  s_pair_layer = NULL;
   text_layer_destroy(s_status_layer);
   s_status_layer = NULL;
   layer_destroy(s_pattern_layer);
@@ -2037,11 +2523,15 @@ static void build_chrono_face(GRect bounds) {
   GRect time_frame = GRect(0, 68, bounds.size.w, 56);
   GRect date_frame = GRect(0, 132, bounds.size.w, 22);
   GRect subdial_frame = GRect(95, 158, 70, 70);
+  GRect subdial_a_frame = GRect(52, 156, 70, 70);
+  GRect subdial_b_frame = GRect(138, 156, 70, 70);
 #elif defined(PBL_ROUND)
   GRect status_frame = GRect(50, 28, 80, 17);
   GRect time_frame = GRect(0, 48, bounds.size.w, 42);
   GRect date_frame = GRect(0, 91, bounds.size.w, 16);
   GRect subdial_frame = GRect(65, 112, 50, 50);
+  GRect subdial_a_frame = GRect(30, 108, 50, 50);
+  GRect subdial_b_frame = GRect(100, 108, 50, 50);
 #else
   int32_t k = cached_layout_scale_permille();
   GRect status_frame = GRect(emery_px(10, k), emery_px(10, k),
@@ -2051,6 +2541,13 @@ static void build_chrono_face(GRect bounds) {
   GRect date_frame = GRect(0, emery_px(105, k), bounds.size.w, emery_px(18, k));
   GRect subdial_frame = GRect(emery_px(75, k), emery_px(126, k), emery_px(50, k), emery_px(50, k));
   GRect register_frame = GRect(emery_px(55, k), emery_px(188, k), emery_px(90, k), emery_px(22, k));
+  // Two-motor toy: a sub-dial per motor either side of center, and a wider
+  // register to fit the fourth pattern (Alternate).
+  GRect subdial_a_frame = GRect(emery_px(30, k), emery_px(128, k), emery_px(50, k), emery_px(50, k));
+  GRect subdial_b_frame = GRect(emery_px(120, k), emery_px(128, k), emery_px(50, k), emery_px(50, k));
+  if (is_dual()) {
+    register_frame = GRect(emery_px(40, k), emery_px(188, k), emery_px(120, k), emery_px(22, k));
+  }
 #endif
 
 #if !defined(PBL_ROUND)
@@ -2079,9 +2576,15 @@ static void build_chrono_face(GRect bounds) {
   text_layer_set_text_alignment(s_date_layer, GTextAlignmentCenter);
   layer_add_child(s_discrete_container, text_layer_get_layer(s_date_layer));
 
-  s_subdial_layer = layer_create(subdial_frame);
+  s_subdial_layer = layer_create(is_dual() ? subdial_a_frame : subdial_frame);
   layer_set_update_proc(s_subdial_layer, chrono_subdial_update_proc);
   layer_add_child(s_discrete_container, s_subdial_layer);
+
+  if (is_dual()) {
+    s_subdial_b_layer = layer_create(subdial_b_frame);
+    layer_set_update_proc(s_subdial_b_layer, chrono_subdial_b_update_proc);
+    layer_add_child(s_discrete_container, s_subdial_b_layer);
+  }
 
 #if !defined(PBL_ROUND)
   s_register_layer = layer_create(register_frame);
@@ -2142,6 +2645,10 @@ static void teardown_discrete_ui(void) {
   if (s_subdial_layer) {
     layer_destroy(s_subdial_layer);
     s_subdial_layer = NULL;
+  }
+  if (s_subdial_b_layer) {
+    layer_destroy(s_subdial_b_layer);
+    s_subdial_b_layer = NULL;
   }
   if (s_register_layer) {
     layer_destroy(s_register_layer);
@@ -2235,6 +2742,52 @@ static void schedule_hello(void) {
   }
 }
 
+// One-time card, in Basic only, the first time a two-motor toy is the
+// target. Also checked on switching to Basic, in case the toy first turned
+// up while the Discrete face was showing.
+static void maybe_show_dual_hint(void) {
+  if (!is_dual() || s_ui_style != UI_STYLE_BASIC
+      || persist_read_bool(PERSIST_KEY_DUAL_HINT_SHOWN)) {
+    return;
+  }
+  persist_write_bool(PERSIST_KEY_DUAL_HINT_SHOWN, true);
+  char hint[96];
+  snprintf(hint, sizeof(hint), "%s has 2 motors. Hold SELECT to control each one.", s_toy_name);
+  if (hint[0] >= 'a' && hint[0] <= 'z') {
+    hint[0] = (char)(hint[0] - 'a' + 'A'); // Game Mode reports model names in lower case
+  }
+  show_hint_card_text(hint);
+}
+
+// Called whenever the phone names the current target's motors. Starts the
+// new target on Both, drops Alternate if it no longer applies, rebuilds the
+// Digital face if it needs one sub-dial more or fewer, and shows the
+// one-time two-motor hint in Basic.
+static void handle_target_change(bool was_dual) {
+  if (was_dual && !is_dual()) {
+    // Matches what the phone does when it falls back to linked control:
+    // carry on at the higher of the two levels.
+    if (s_level_b > s_intensity) {
+      s_intensity = s_level_b;
+    }
+  }
+  s_focus = FOCUS_BOTH;
+  s_level_b = s_intensity;
+  bool pattern_dropped = false;
+  if (s_pattern >= available_pattern_count()) {
+    s_pattern = PATTERN_STEADY;
+    pattern_dropped = true;
+  }
+  if (was_dual != is_dual() && s_discrete_face == DISCRETE_FACE_CHRONO) {
+    rebuild_discrete_face();
+  }
+  update_display();
+  if (pattern_dropped && s_active) {
+    send_current_levels();
+  }
+  maybe_show_dual_hint();
+}
+
 static void inbox_received_callback(DictionaryIterator *iterator, void *context) {
   log_heap("inbox_received_callback start");
 
@@ -2253,6 +2806,7 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
       s_ui_style = new_ui_style;
       persist_write_int(PERSIST_KEY_UI_STYLE, s_ui_style);
       switch_ui_style();
+      maybe_show_dual_hint();
     }
   }
 
@@ -2287,6 +2841,78 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     strncpy(s_toy_name, toy_name_tuple->value->cstring, sizeof(s_toy_name) - 1);
     s_toy_name[sizeof(s_toy_name) - 1] = '\0';
     show_toy_name_briefly();
+  }
+
+  // The current target's motor count and model arrive with its name. A
+  // change of target always starts back on Both.
+  Tuple *toy_motors_tuple = dict_find(iterator, MESSAGE_KEY_toy_motors);
+  Tuple *toy_model_tuple = dict_find(iterator, MESSAGE_KEY_toy_model);
+  if (toy_motors_tuple || toy_model_tuple) {
+    bool was_dual = is_dual();
+    if (toy_motors_tuple) {
+      s_toy_motors = (toy_motors_tuple->value->int32 == 2) ? 2 : 1;
+    }
+    if (toy_model_tuple) {
+      strncpy(s_toy_model, toy_model_tuple->value->cstring, sizeof(s_toy_model) - 1);
+      s_toy_model[sizeof(s_toy_model) - 1] = '\0';
+    }
+    resolve_motor_labels();
+    handle_target_change(was_dual);
+  }
+
+  Tuple *both_mode_tuple = dict_find(iterator, MESSAGE_KEY_both_mode);
+  if (both_mode_tuple) {
+    int new_both_mode = (both_mode_tuple->value->int32 == BOTH_MODE_GAP) ? BOTH_MODE_GAP : BOTH_MODE_SAME;
+    if (new_both_mode != s_both_mode) {
+      s_both_mode = new_both_mode;
+      persist_write_int(PERSIST_KEY_BOTH_MODE, s_both_mode);
+    }
+  }
+
+  Tuple *tz_tuple = dict_find(iterator, MESSAGE_KEY_tz_offset_minutes);
+  if (tz_tuple) {
+    int new_tz = (int)tz_tuple->value->int32;
+    if (new_tz >= -720 && new_tz <= 840 && new_tz != s_tz_offset_minutes) {
+      s_tz_offset_minutes = new_tz;
+      persist_write_int(PERSIST_KEY_TZ_OFFSET, s_tz_offset_minutes);
+      if (s_hands_layer) {
+        layer_mark_dirty(s_hands_layer);
+      }
+    }
+  }
+
+  Tuple *gmt_24h_tuple = dict_find(iterator, MESSAGE_KEY_gmt_24h);
+  if (gmt_24h_tuple) {
+    bool new_24h = gmt_24h_tuple->value->int32 != 0;
+    if (new_24h != s_gmt_24h) {
+      s_gmt_24h = new_24h;
+      persist_write_bool(PERSIST_KEY_GMT_24H, s_gmt_24h);
+      if (s_hands_layer) {
+        layer_mark_dirty(s_hands_layer);
+      }
+    }
+  }
+
+  Tuple *labels_tuple = dict_find(iterator, MESSAGE_KEY_motor_labels);
+  if (labels_tuple) {
+    const char *incoming = labels_tuple->value->cstring;
+    bool same = true;
+    for (size_t i = 0; i < sizeof(s_motor_labels); i++) {
+      if (incoming[i] != s_motor_labels[i]) {
+        same = false;
+        break;
+      }
+      if (!incoming[i]) {
+        break;
+      }
+    }
+    if (!same) {
+      strncpy(s_motor_labels, incoming, sizeof(s_motor_labels) - 1);
+      s_motor_labels[sizeof(s_motor_labels) - 1] = '\0';
+      persist_write_string(PERSIST_KEY_MOTOR_LABELS, s_motor_labels);
+      resolve_motor_labels();
+      update_display();
+    }
   }
 
   Tuple *toy_battery_tuple = dict_find(iterator, MESSAGE_KEY_toy_battery);
@@ -2455,7 +3081,7 @@ static void window_load(Window *window) {
   // to the top of the root layer on every trigger.
   Layer *window_layer = window_get_root_layer(s_window);
   GRect bounds = layer_get_bounds(window_layer);
-  s_hint_card_layer = layer_create(GRect(0, -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT));
+  s_hint_card_layer = layer_create(hint_card_frame(bounds, false));
   layer_set_update_proc(s_hint_card_layer, hint_card_update_proc);
   layer_set_hidden(s_hint_card_layer, true);
   layer_add_child(window_layer, s_hint_card_layer);
@@ -2552,6 +3178,16 @@ static void init(void) {
   s_link_mode = persist_exists(PERSIST_KEY_LINK_MODE)
     ? persist_read_int(PERSIST_KEY_LINK_MODE)
     : LINK_MODE_WIFI;
+  s_both_mode = persist_exists(PERSIST_KEY_BOTH_MODE)
+    ? persist_read_int(PERSIST_KEY_BOTH_MODE)
+    : BOTH_MODE_SAME;
+  s_tz_offset_minutes = persist_exists(PERSIST_KEY_TZ_OFFSET)
+    ? persist_read_int(PERSIST_KEY_TZ_OFFSET)
+    : 0; // GMT
+  s_gmt_24h = persist_exists(PERSIST_KEY_GMT_24H) && persist_read_bool(PERSIST_KEY_GMT_24H);
+  if (persist_exists(PERSIST_KEY_MOTOR_LABELS)) {
+    persist_read_string(PERSIST_KEY_MOTOR_LABELS, s_motor_labels, sizeof(s_motor_labels));
+  }
 
   recompute_basic_pattern_color();
   recompute_discrete_muted();

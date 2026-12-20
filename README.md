@@ -272,7 +272,9 @@ Same buttons regardless of display style:
 - **SELECT** — pause/resume. Pausing stops vibration but remembers the
   intensity; resuming sends that same level again.
 - **Hold SELECT** — cycle the target toy: All Toys → toy 1 → toy 2 → … →
-  back to All Toys. If you're actively vibrating, the running pattern moves
+  back to All Toys. With a two-motor toy selected it first steps through
+  that toy's motors (see "Two-motor toys" below). With only one toy
+  connected, the cycle skips the duplicate "All Toys" entry. If you're actively vibrating, the running pattern moves
   from the old target to the new one (old target stops, new one starts at
   the same intensity/pattern); if paused, it just changes what the next
   resume will target. The selection isn't persisted — it resets to All Toys
@@ -465,6 +467,67 @@ group sends every member's id at once, comma-joined into the `toy` field
 (`currentToyId()` joins an array selection into a single string before any
 `Function`/`Pattern` request sees it) — the Standard API's documented way to
 target multiple specific toys at once (Remote 7.71.0+).
+
+## Two-motor toys (1.4.0)
+
+> **Help test this.** Two-motor control is new and has not yet been tried on
+> a real two-motor toy. If you own a Dolce, Edge, Gemini or Hyphy, please
+> [open an issue](https://github.com/MrArron/Lovense-Pebble-Control/issues)
+> saying which toy, Wi-Fi or Bluetooth, and whether each motor responded on
+> its own. Good reports will be noted here.
+
+The Dolce, Edge, Gemini and Hyphy each have two vibration motors (confirmed
+by the [Buttplug project's device list](https://github.com/buttplugio/buttplug)).
+With one of them selected, the watch keeps a level for each motor and a
+**focus**:
+
+- **Hold SELECT** steps **Both → Motor 1 → Motor 2**, then on to the next
+  toy. Each step has its own long buzz (long-short for Both, one long for
+  Motor 1, two long for Motor 2), longer than the pattern buzzes so the two
+  can't be confused. Every newly selected toy starts on Both, and selection
+  still resets on launch.
+- **UP / DOWN** move the motor in focus. On Both they keep the two motors at
+  the **same level** by default. The Control tab's **Two-motor toys**
+  setting can instead **keep the gap**, moving both by the same step and
+  stopping when either reaches 0 or 20.
+- **SELECT**, the safety auto-pause and closing the app stop both motors.
+- **Alternate** is a fourth pattern, offered only with a two-motor toy: the
+  motors take turns, one second each, at their own levels. Pulse and Wave
+  run each motor at its own level.
+
+What the watch shows:
+
+- **Basic**: both figures side by side, each with a level bar and a label.
+  The focused motor is large; on Both a link mark sits between them. The
+  tip line names what the next Hold SELECT does. A one-time card explains
+  the cycle the first time a two-motor toy is selected.
+- **Analog**: a second hand in the style of a GMT watch hand shows motor 2,
+  and the seconds hand still shows motor 1. When idle, the GMT hand points
+  at the time in a **second time zone** (GMT by default, or pick one on the
+  Display tab), on a 12-hour scale or, if you tick the box, the traditional
+  24-hour one. The motor not in focus is drawn muted.
+- **Digital**: two sub-dials, motor 1 on the left and motor 2 on the right,
+  and the pattern register gains a fourth column.
+- **Mixer** (Pebble Time 2, Pebble Round 2 touch mode): swipe on the left
+  half of the screen for motor 1 and the right half for motor 2. The focus
+  moves to the motor you swiped.
+
+**Motor names.** Lovense's documentation gives no names for the two motors
+and no per-motor information in `GetToys`, so the watch says "Motor 1" and
+"Motor 2" unless you name them on the Toys tab (up to 7 letters per motor,
+per model).
+
+**How it's sent.**
+
+- **Bluetooth** (companion): `Vibrate1:N;` and `Vibrate2:N;`, the per-motor
+  commands of Lovense's Bluetooth protocol. When both levels match it sends
+  a plain `Vibrate:N;`.
+- **Wi-Fi** (Game Mode): Lovense's Standard API documents no per-motor
+  action, so the app tries `Vibrate1:a,Vibrate2:b` in a `Function` request.
+  If Lovense Remote refuses it, the app drives both motors together at the
+  higher level from then on, and the watch drops back to one level. Whether
+  Lovense Remote accepts it is the main open question.
+- Which physical motor is "1" isn't documented, and may differ by model.
 
 ## Basic and Discrete mode colors
 
@@ -670,6 +733,9 @@ touchscreen:
     a time (Analog's 6 o'clock glyph, or Gabbro's round Digital face, which
     has no register at all), so a long-press there just cycles to the next
     pattern instead.
+- **Mixer** — the Touchscreen gestures, plus with a two-motor toy the left
+  half of the screen swipes motor 1 and the right half motor 2 (see
+  "Two-motor toys"). With a one-motor toy it acts like Touchscreen.
 - **Off** — buttons only, no accelerometer or touch handling at all.
 
 ## Edge-to-edge bezel and layout corrections (rectangular platforms)

@@ -78,4 +78,17 @@ class LovenseProtocolTest {
         assertEquals(listOf("85;"), b.feed("5;"))
         assertEquals(listOf("OK;", "S:11:AB;"), b.feed("OK;S:11:AB;"))
     }
+
+    @Test fun dualMotorModels() {
+        assertEquals(2, LovenseProtocol.motorCount("Dolce"))
+        assertEquals(2, LovenseProtocol.motorCount("Edge"))
+        assertEquals(1, LovenseProtocol.motorCount("Lush"))
+        assertEquals(1, LovenseProtocol.motorCount(null))
+    }
+
+    @Test fun levelCommandsUsePerMotorOnlyWhenLevelsDiffer() {
+        assertEquals(listOf("Vibrate:6;"), LovenseProtocol.levelCommands(2, 6, 6))
+        assertEquals(listOf("Vibrate1:4;", "Vibrate2:16;"), LovenseProtocol.levelCommands(2, 4, 16))
+        assertEquals(listOf("Vibrate:4;"), LovenseProtocol.levelCommands(1, 4, 16))
+    }
 }

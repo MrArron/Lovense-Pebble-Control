@@ -34,6 +34,12 @@ lives on the watch), toy switching with Hold SELECT (All Toys, then each
 connected toy), the toy connection glyph and the toy battery row. Toy groups
 from the settings page are Wi-Fi only for now.
 
+Two-motor toys (Dolce, Edge, Gemini, Hyphy, 1.4.0): each motor gets its own
+level with `Vibrate1:N;` / `Vibrate2:N;`, and the Alternate pattern hands
+off between them every second. The model is recognised from the toy's name
+(`LovenseProtocol.motorCount`). This has not been tried on a real two-motor
+toy yet; see "Help test" in the main README.
+
 ## Code
 
 - `core/`: plain Kotlin, unit tested. `LovenseProtocol` (commands, reply
