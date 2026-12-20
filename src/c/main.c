@@ -268,6 +268,7 @@ static PropertyAnimation *s_hint_card_anim = NULL;
 static char s_hint_card_text[140];
 static GPoint s_hint_touch_down_point;
 #define HINT_CARD_HEIGHT 54
+#define HINT_CARD_HEIGHT_ROUND 84
 #define HINT_CARD_ANIM_MS 220
 #define HINT_CARD_AUTO_DISMISS_MS 6000
 #define HINT_CARD_SWIPE_THRESHOLD_PX 15
@@ -584,8 +585,23 @@ static void draw_rotated_rect(GContext *ctx, GPoint pivot, int32_t angle,
     .x = (int16_t)(pivot.x + (s * far) / TRIG_MAX_RATIO),
     .y = (int16_t)(pivot.y - (c * far) / TRIG_MAX_RATIO),
   };
+  if (half_w == 0) {
+    // 1px wide (ticks and needles scaled down for the 144x168 watches): a
+    // filled path would have no area at all, so draw a plain line.
+    graphics_context_set_stroke_color(ctx, color);
+    graphics_context_set_stroke_width(ctx, 1);
+    graphics_draw_line(ctx, near_c, far_c);
+    return;
+  }
   int16_t perp_x = (int16_t)((c * half_w) / TRIG_MAX_RATIO);
   int16_t perp_y = (int16_t)((s * half_w) / TRIG_MAX_RATIO);
+  if (half_w == 1) {
+    // Truncating 1 * sin/cos gives 0 on both axes at any diagonal angle,
+    // which collapsed thin needles to nothing everywhere except 12, 3, 6
+    // and 9 o'clock. Round instead. Cardinal angles come out the same.
+    perp_x = (int16_t)((c + (c >= 0 ? TRIG_MAX_RATIO / 2 : -TRIG_MAX_RATIO / 2)) / TRIG_MAX_RATIO);
+    perp_y = (int16_t)((s + (s >= 0 ? TRIG_MAX_RATIO / 2 : -TRIG_MAX_RATIO / 2)) / TRIG_MAX_RATIO);
+  }
 
   // A single GPath, created once and reused for every rotated-rect draw
   // (ticks, hands, needles - up to ~15 calls per redraw, and this redraws
@@ -2130,8 +2146,9 @@ static void hint_card_update_proc(Layer *layer, GContext *ctx) {
   graphics_context_set_fill_color(ctx, GColorBlack);
   graphics_fill_rect(ctx, bounds, 10, GCornersAll);
   graphics_context_set_text_color(ctx, GColorWhite);
-  GRect text_rect = GRect(bounds.origin.x + 12, bounds.origin.y + 6,
-                           bounds.size.w - 24, bounds.size.h - 12);
+  int16_t pad = PBL_IF_ROUND_ELSE(8, 12);
+  GRect text_rect = GRect(bounds.origin.x + pad, bounds.origin.y + 6,
+                           bounds.size.w - 2 * pad, bounds.size.h - 12);
   graphics_draw_text(ctx, s_hint_card_text, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
                       text_rect, GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
 }
@@ -2195,6 +2212,20 @@ static void hint_touch_handler(const TouchEvent *event, void *context) {
 }
 #endif
 
+// Where the hint card sits when shown (or, with shown false, just above the
+// screen to slide in from). Round screens get a narrower, lower, taller
+// card so the text clears the curved edge.
+static GRect hint_card_frame(GRect bounds, bool shown) {
+#if defined(PBL_ROUND)
+  int16_t inset = (int16_t)(bounds.size.w / 6 + 4);
+  int16_t h = HINT_CARD_HEIGHT_ROUND;
+  int16_t y = shown ? (int16_t)(bounds.size.h / 8) : (int16_t)-h;
+  return GRect(inset, y, (int16_t)(bounds.size.w - 2 * inset), h);
+#else
+  return GRect(0, shown ? 0 : -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT);
+#endif
+}
+
 static void show_hint_card_text(const char *text) {
   if (!s_hint_card_layer) {
     return;
@@ -2214,8 +2245,8 @@ static void show_hint_card_text(const char *text) {
   layer_mark_dirty(s_hint_card_layer);
 
   GRect bounds = layer_get_bounds(window_layer);
-  GRect from = GRect(0, -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT);
-  GRect to = GRect(0, 0, bounds.size.w, HINT_CARD_HEIGHT);
+  GRect from = hint_card_frame(bounds, false);
+  GRect to = hint_card_frame(bounds, true);
   s_hint_card_anim = property_animation_create_layer_frame(s_hint_card_layer, &from, &to);
   animation_set_duration((Animation *)s_hint_card_anim, HINT_CARD_ANIM_MS);
   AnimationHandlers handlers = { .stopped = hint_card_anim_stopped };
@@ -2250,7 +2281,7 @@ static void dismiss_gesture_hint_card(void) {
   Layer *window_layer = window_get_root_layer(s_window);
   GRect bounds = layer_get_bounds(window_layer);
   GRect from = layer_get_frame(s_hint_card_layer);
-  GRect to = GRect(0, -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT);
+  GRect to = hint_card_frame(bounds, false);
   s_hint_card_anim = property_animation_create_layer_frame(s_hint_card_layer, &from, &to);
   animation_set_duration((Animation *)s_hint_card_anim, HINT_CARD_ANIM_MS);
   AnimationHandlers handlers = { .stopped = hint_card_anim_stopped };
@@ -2711,6 +2742,23 @@ static void schedule_hello(void) {
   }
 }
 
+// One-time card, in Basic only, the first time a two-motor toy is the
+// target. Also checked on switching to Basic, in case the toy first turned
+// up while the Discrete face was showing.
+static void maybe_show_dual_hint(void) {
+  if (!is_dual() || s_ui_style != UI_STYLE_BASIC
+      || persist_read_bool(PERSIST_KEY_DUAL_HINT_SHOWN)) {
+    return;
+  }
+  persist_write_bool(PERSIST_KEY_DUAL_HINT_SHOWN, true);
+  char hint[96];
+  snprintf(hint, sizeof(hint), "%s has 2 motors. Hold SELECT to control each one.", s_toy_name);
+  if (hint[0] >= 'a' && hint[0] <= 'z') {
+    hint[0] = (char)(hint[0] - 'a' + 'A'); // Game Mode reports model names in lower case
+  }
+  show_hint_card_text(hint);
+}
+
 // Called whenever the phone names the current target's motors. Starts the
 // new target on Both, drops Alternate if it no longer applies, rebuilds the
 // Digital face if it needs one sub-dial more or fewer, and shows the
@@ -2737,13 +2785,7 @@ static void handle_target_change(bool was_dual) {
   if (pattern_dropped && s_active) {
     send_current_levels();
   }
-  if (is_dual() && !was_dual && s_ui_style == UI_STYLE_BASIC
-      && !persist_read_bool(PERSIST_KEY_DUAL_HINT_SHOWN)) {
-    persist_write_bool(PERSIST_KEY_DUAL_HINT_SHOWN, true);
-    char hint[96];
-    snprintf(hint, sizeof(hint), "%s has 2 motors. Hold SELECT to control each one.", s_toy_name);
-    show_hint_card_text(hint);
-  }
+  maybe_show_dual_hint();
 }
 
 static void inbox_received_callback(DictionaryIterator *iterator, void *context) {
@@ -2764,6 +2806,7 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
       s_ui_style = new_ui_style;
       persist_write_int(PERSIST_KEY_UI_STYLE, s_ui_style);
       switch_ui_style();
+      maybe_show_dual_hint();
     }
   }
 
@@ -3038,7 +3081,7 @@ static void window_load(Window *window) {
   // to the top of the root layer on every trigger.
   Layer *window_layer = window_get_root_layer(s_window);
   GRect bounds = layer_get_bounds(window_layer);
-  s_hint_card_layer = layer_create(GRect(0, -HINT_CARD_HEIGHT, bounds.size.w, HINT_CARD_HEIGHT));
+  s_hint_card_layer = layer_create(hint_card_frame(bounds, false));
   layer_set_update_proc(s_hint_card_layer, hint_card_update_proc);
   layer_set_hidden(s_hint_card_layer, true);
   layer_add_child(window_layer, s_hint_card_layer);
