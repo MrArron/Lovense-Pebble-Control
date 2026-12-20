@@ -997,10 +997,14 @@ Pebble.addEventListener('appmessage', function (e) {
       s_selectedToyIndex = 1;
     }
     var newToyId = currentToyId();
+    // The watch has already reset to "Both" with both motors at this level.
+    if (typeof intensity === 'number') {
+      s_lastIntensity = intensity;
+      s_lastLevelB = intensity;
+    }
     if (s_isActive) {
-      // Move the running pattern from the old target to the new one. The
-      // watch resets to "Both" on a target change and resends its levels,
-      // so start the new target linked at motor 1's level.
+      // Move the running pattern from the old target to the new one, linked
+      // at the level the watch reset to.
       var pattern2 = (s_lastPattern === PATTERN_ALTERNATE && currentMotors() !== 2) ? PATTERN_STEADY : s_lastPattern;
       sendStopTo(oldToyId);
       startPatternTo(newToyId, pattern2, s_lastIntensity, s_lastIntensity);
@@ -1489,7 +1493,7 @@ Pebble.addEventListener('showConfiguration', function () {
     '<div id="nav-control" style="display:none">' +
     '<p class="m3-section-title">Gesture control</p>' +
     '<div class="m3-card">' +
-    '<p class="m3-hint" style="margin-bottom:10px">Emery &amp; Gabbro only — pause/resume without pressing a button.</p>' +
+    '<p class="m3-hint" style="margin-bottom:10px">Pebble Time 2 &amp; Pebble Round 2 only — pause/resume without pressing a button.</p>' +
     '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="touchPlayMode" id="touch-accel" value="accel" ' + (touchPlayMode === 'accel' ? 'checked' : '') + '>' +
     '<div><label for="touch-accel">Double-knock</label><p>Accelerometer — two knocks within 400ms</p></div></div>' +
     '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="touchPlayMode" id="touch-screen" value="touchscreen" ' + (touchPlayMode === 'touchscreen' ? 'checked' : '') + '>' +
