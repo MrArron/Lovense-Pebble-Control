@@ -123,7 +123,7 @@ jobs:
           ## Lovense Remote for Pebble ${VERSION}
 
           - \`lovense-remote-${VERSION}.pbw\`: the watch app (also on the Pebble app store).
-          - \`lovense-remote-companion-${VERSION}.apk\`: optional Android companion (Android 10+) for Bluetooth control with no Wi-Fi. Sideload it.
+          - \`lovense-remote-companion-${VERSION}.apk\`: Pebble Lovense Remote, the optional Android companion (Android 10+) for Bluetooth control with no Wi-Fi. Sideload it.
           - \`SHA256SUMS.txt\`: checksums.
 
           Setup and details: https://github.com/${GITHUB_REPOSITORY}#readme

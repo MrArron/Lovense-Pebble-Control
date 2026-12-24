@@ -7,7 +7,16 @@ decisions and reasoning; this file is the short version meant for pasting
 straight into a `pebble publish` release-notes field or a store listing
 update.
 
-## [1.4.1] - Unreleased
+## [1.4.2] - Unreleased
+
+### Changed
+
+- The Android companion is now named **Pebble Lovense Remote**, so it no
+  longer has the same name as the official Lovense Remote app on your phone.
+  It installs over 1.4.1 as a normal update and keeps your toys and
+  settings. Nothing else changes, on the phone or the watch.
+
+## [1.4.1] - 2026-12-24
 
 ### Fixed
 
