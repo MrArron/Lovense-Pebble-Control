@@ -1,7 +1,8 @@
-# Lovense Remote companion (Android)
+# Pebble Lovense Remote companion (Android)
 
-Optional Android app, also named **Lovense Remote** and using the same icon
-as the Pebble store listing, that lets the watch app work with **no Wi-Fi**. Instead of going through the official Lovense Remote app's Game Mode, the Pebble app
+Optional Android app, named **Pebble Lovense Remote** so it can't be mistaken
+for the official Lovense Remote app, and using the same icon as the Pebble
+store listing, that lets the watch app work with **no Wi-Fi**. Instead of going through the official Lovense Remote app's Game Mode, the Pebble app
 hands the watch's button presses to this app (PebbleKit Android 2), and this
 app drives the toy over Bluetooth LE using Lovense's own command protocol
 (`Vibrate:N;`, `Battery;`, `DeviceType;`, documented by the

@@ -51,8 +51,8 @@ Two ways to connect, chosen on the settings page:
   phone on the same Wi-Fi network. No internet needed. Supports multi-toy
   groups.
 - Bluetooth (new in 1.3.0, Android only): works anywhere, with no Wi-Fi
-  at all. Install the free Lovense Remote companion app for Android (from
-  the GitHub releases page linked below) and it connects to the toy
+  at all. Install the free Pebble Lovense Remote companion app for Android
+  (from the GitHub releases page linked below) and it connects to the toy
   directly through the Pebble app. Steady, Pulse, Wave, intensity, pause,
   toy switching and the toy's battery level all work.
 
@@ -61,7 +61,10 @@ presets, toy connection and battery status on the watch, and support for
 every Pebble, from the original Pebble to Pebble Time 2 and the round
 Pebble Round 2.
 
-Setup guide and companion download:
+Android companion download (for Bluetooth):
+https://github.com/MrArron/Lovense-Pebble-Control/releases/latest
+
+Setup guide:
 https://github.com/MrArron/Lovense-Pebble-Control
 
 This app is created independently by its developer and is not affiliated
@@ -78,4 +81,5 @@ used as the in-app menu icon (`MENU_ICON` in `package.json`).
 The Android companion (`android-companion/`) uses the same mark as its
 launcher icon (`res/drawable/ic_launcher_foreground.xml`, drawn from the
 store icon's design: Lovense-blue `#0B90E0`, coral `#F2604D` "p", white
-lens) and the same name, "Lovense Remote".
+lens). Its name is "Pebble Lovense Remote", so it isn't identical to the
+official Lovense Remote app on the phone.

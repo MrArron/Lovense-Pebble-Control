@@ -130,7 +130,7 @@ fun MainScreen() {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Lovense Remote", style = MaterialTheme.typography.headlineSmall)
+        Text("Pebble Lovense Remote", style = MaterialTheme.typography.headlineSmall)
         Text(
             "The companion to the Lovense Remote Pebble watch app. Controls your toy over Bluetooth, with no Wi-Fi needed.",
             style = MaterialTheme.typography.bodyMedium,
