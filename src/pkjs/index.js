@@ -991,23 +991,31 @@ Pebble.addEventListener('appmessage', function (e) {
     // covered it, nothing further to do.
   } else if (command === 'next_toy') {
     var oldToyId = currentToyId();
+    var oldTarget = targetToy();
+    var wasDual = currentMotors() === 2;
     s_selectedToyIndex = (s_selectedToyIndex + 1) % s_toyList.length;
     // With one toy known, "All Toys" would just repeat it - skip that stop.
     if (s_selectedToyIndex === 0 && individualToys().length === 1 && s_toyList.length > 1) {
       s_selectedToyIndex = 1;
     }
     var newToyId = currentToyId();
-    // The watch has already reset to "Both" with both motors at this level.
+    var newTarget = targetToy();
+    // Same rules as the watch's handle_target_change(): two-motor to
+    // two-motor keeps both levels, two-motor to one level carries motor 2's
+    // (the one Hold SELECT leaves from).
     if (typeof intensity === 'number') {
-      s_lastIntensity = intensity;
-      s_lastLevelB = intensity;
+      var isDual = currentMotors() === 2;
+      s_lastIntensity = (wasDual && !isDual) ? levelB : intensity;
+      s_lastLevelB = (wasDual && isDual) ? levelB : s_lastIntensity;
     }
-    if (s_isActive) {
-      // Move the running pattern from the old target to the new one, linked
-      // at the level the watch reset to.
+    // "All Toys" with one toy known is that same toy, under a null id.
+    var sameTarget = oldToyId === newToyId ||
+      (oldTarget && newTarget && oldTarget.id === newTarget.id);
+    if (s_isActive && !sameTarget) {
+      // Move the running pattern from the old target to the new one.
       var pattern2 = (s_lastPattern === PATTERN_ALTERNATE && currentMotors() !== 2) ? PATTERN_STEADY : s_lastPattern;
       sendStopTo(oldToyId);
-      startPatternTo(newToyId, pattern2, s_lastIntensity, s_lastIntensity);
+      startPatternTo(newToyId, pattern2, s_lastIntensity, s_lastLevelB);
     }
     sendTargetToWatch(true);
     sendToyBatteryIfChanged();
@@ -1508,7 +1516,7 @@ Pebble.addEventListener('showConfiguration', function () {
     '<div class="m3-card">' +
     '<p class="m3-hint" style="margin-bottom:10px">Toys like the Dolce and Edge have two motors. Hold SELECT on the watch to step through Both, Motor 1 and Motor 2. This sets what UP and DOWN do on Both.</p>' +
     '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="bothMode" id="both-same" value="same" ' + (bothMode === 'same' ? 'checked' : '') + '>' +
-    '<div><label for="both-same">Same level <span style="font-size:11px;opacity:.65">(default)</span></label><p>Both motors always match</p></div></div>' +
+    '<div><label for="both-same">Same level <span style="font-size:11px;opacity:.65">(default)</span></label><p>UP or DOWN brings both motors to one level, then moves them together. Nothing changes until you press one</p></div></div>' +
     '<div class="m3-radio-item"><input type="radio" class="m3-radio" name="bothMode" id="both-gap" value="gap" ' + (bothMode === 'gap' ? 'checked' : '') + '>' +
     '<div><label for="both-gap">Keep the gap</label><p>Both motors move together, keeping any difference you set on Motor 1 or Motor 2</p></div></div>' +
     '</div>' +

@@ -17,8 +17,8 @@ android {
         applicationId = "com.mrarron.lovensecompanion"
         minSdk = 29
         targetSdk = 37
-        versionCode = 140
-        versionName = "1.4.0"
+        versionCode = 141
+        versionName = "1.4.1"
     }
 
     // Release signing from keystore.properties (never in git). Android only installs updates

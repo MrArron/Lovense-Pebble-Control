@@ -7,6 +7,20 @@ decisions and reasoning; this file is the short version meant for pasting
 straight into a `pebble publish` release-notes field or a store listing
 update.
 
+## [1.4.1] - Unreleased
+
+### Fixed
+
+- **Two-motor toys keep their speeds when you hold SELECT.** Holding SELECT
+  now only changes which motor you're controlling. Before, coming back round
+  to Both forced the two motors to the same speed.
+- On **Both** with different speeds, the watch shows both and leaves them
+  alone until you press a button. The first UP matches the motors at the
+  higher speed and the first DOWN at the lower one, then they move together.
+  The "Keep the gap" setting works as before.
+- Over Bluetooth, update the Android companion to 1.4.1 too. With an older
+  companion the speeds are put back, but may change for a moment first.
+
 ## [1.4.0] - Unreleased
 
 ### Added
