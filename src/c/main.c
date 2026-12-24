@@ -86,7 +86,7 @@
 #define FOCUS_B 2
 
 // What UP/DOWN do while the focus is Both (both_mode setting).
-#define BOTH_MODE_SAME 0 // default: both motors always match
+#define BOTH_MODE_SAME 0 // default: a press puts both motors at one level
 #define BOTH_MODE_GAP 1  // both move together, keeping any difference
 
 #define MOTOR_LABEL_MAX 7
@@ -197,6 +197,8 @@ static int s_focus = FOCUS_BOTH;
 static int s_toy_motors = 1;
 static char s_toy_model[16] = "";
 static int s_both_mode = BOTH_MODE_SAME;
+// Set from sending next_toy until the phone answers with the new target.
+static bool s_next_toy_pending = false;
 static int s_tz_offset_minutes = 0; // second time zone for the GMT hand, minutes from UTC
 static bool s_gmt_24h = false;
 static char s_motor_labels[112] = ""; // "dolce=Inner,Outer;edge=Base,Tip" from settings
@@ -1676,8 +1678,11 @@ static void send_current_levels(void) {
 }
 
 // UP/DOWN: moves whichever motor(s) the focus names. On Both, the default
-// keeps the motors matched; "keep the gap" moves both by the same step and
-// stops at the ends so the difference survives.
+// brings the motors to one level: if they differ, the first UP matches them
+// at the higher level and the first DOWN at the lower one (so UP never slows
+// a motor and DOWN never speeds one up), and later presses step them
+// together. "Keep the gap" moves both by the same step and stops at the ends
+// so the difference survives.
 static void adjust_levels(int delta) {
   if (!is_dual() || s_focus == FOCUS_A) {
     s_intensity = clamp_level(s_intensity + delta);
@@ -1693,6 +1698,10 @@ static void adjust_levels(int delta) {
     }
     s_intensity += delta;
     s_level_b += delta;
+  } else if (s_intensity != s_level_b) {
+    bool use_a = (delta > 0) == (s_intensity > s_level_b);
+    s_intensity = use_a ? s_intensity : s_level_b;
+    s_level_b = s_intensity;
   } else {
     s_intensity = clamp_level(s_intensity + delta);
     s_level_b = s_intensity;
@@ -1703,6 +1712,11 @@ static void adjust_levels(int delta) {
 // the committed levels without changing them (the drag is only committed on
 // liftoff).
 static void levels_for_swipe(int value, int target, int *a, int *b) {
+  if (is_dual() && target == FOCUS_BOTH && s_both_mode == BOTH_MODE_SAME) {
+    *a = value;
+    *b = value;
+    return;
+  }
   int saved_a = s_intensity, saved_b = s_level_b, saved_focus = s_focus;
   s_focus = target;
   int base = (is_dual() && target == FOCUS_B) ? s_level_b : s_intensity;
@@ -2323,22 +2337,20 @@ static void select_long_click_handler(ClickRecognizerRef recognizer, void *conte
   if (is_dual() && s_focus != FOCUS_B) {
     // Two-motor toy: step the focus Both -> Motor 1 -> Motor 2 on the watch
     // before moving on to the next toy. Nothing on the toy changes, so the
-    // phone only gets the usual connectivity ping (which carries the focus).
+    // phone only gets a connectivity ping, even while playing.
     s_focus = (s_focus == FOCUS_BOTH) ? FOCUS_A : FOCUS_B;
     vibes_enqueue_custom_pattern(HAPTIC_FOCUS[s_focus]);
     show_focus_briefly();
     update_display();
-    send_current_levels();
+    send_command_msg("ping", s_intensity);
     return;
   }
   // Leaving the last motor (or a one-motor toy): back to Both for whichever
-  // toy comes next, with both motors at the level that was being driven, so
-  // the next target starts from one predictable level.
-  if (is_dual() && s_focus == FOCUS_B) {
-    s_intensity = s_level_b;
-  }
+  // toy comes next. The levels stay as they are: with one toy connected the
+  // "next" toy is this same one. handle_target_change() settles them if the
+  // new target has a different number of motors.
   s_focus = FOCUS_BOTH;
-  s_level_b = s_intensity;
+  s_next_toy_pending = true;
   update_display();
   // Ask the phone to cycle to the next toy (or "All Toys"). It replies with
   // the new selection's name via MESSAGE_KEY_toy_name.
@@ -2764,15 +2776,21 @@ static void maybe_show_dual_hint(void) {
 // Digital face if it needs one sub-dial more or fewer, and shows the
 // one-time two-motor hint in Basic.
 static void handle_target_change(bool was_dual) {
+  bool from_next_toy = s_next_toy_pending;
+  s_next_toy_pending = false;
   if (was_dual && !is_dual()) {
-    // Matches what the phone does when it falls back to linked control:
-    // carry on at the higher of the two levels.
-    if (s_level_b > s_intensity) {
+    // Hold SELECT leaves from motor 2, so its level carries over. Otherwise
+    // match what the phone does when it falls back to linked control: carry
+    // on at the higher of the two levels.
+    if (from_next_toy || s_level_b > s_intensity) {
       s_intensity = s_level_b;
     }
   }
   s_focus = FOCUS_BOTH;
-  s_level_b = s_intensity;
+  // A two-motor target keeps each motor's level; anything else has just one.
+  if (!was_dual || !is_dual()) {
+    s_level_b = s_intensity;
+  }
   bool pattern_dropped = false;
   if (s_pattern >= available_pattern_count()) {
     s_pattern = PATTERN_STEADY;
@@ -2782,7 +2800,11 @@ static void handle_target_change(bool was_dual) {
     rebuild_discrete_face();
   }
   update_display();
-  if (pattern_dropped && s_active) {
+  // Companions before 1.4.1 put every motor at motor 1's level on next_toy,
+  // so repeat the levels over Bluetooth when leaving a toy where they differed.
+  bool restore = from_next_toy && was_dual && s_link_mode == LINK_MODE_BLUETOOTH
+                 && (!is_dual() || s_level_b != s_intensity);
+  if ((pattern_dropped || restore) && s_active) {
     send_current_levels();
   }
   maybe_show_dual_hint();

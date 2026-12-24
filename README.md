@@ -486,8 +486,12 @@ With one of them selected, the watch keeps a level for each motor and a
   Motor 1, two long for Motor 2), longer than the pattern buzzes so the two
   can't be confused. Every newly selected toy starts on Both, and selection
   still resets on launch.
-- **UP / DOWN** move the motor in focus. On Both they keep the two motors at
-  the **same level** by default. The Control tab's **Two-motor toys**
+  Holding SELECT never changes a two-motor toy's speeds while you stay on
+  it (1.4.1): coming back round to Both leaves each motor where it was.
+- **UP / DOWN** move the motor in focus. On Both they bring the two motors to
+  the **same level** by default: if the levels differ, the first UP matches
+  them at the higher one and the first DOWN at the lower one, and further
+  presses move them together. The Control tab's **Two-motor toys**
   setting can instead **keep the gap**, moving both by the same step and
   stopping when either reaches 0 or 20.
 - **SELECT**, the safety auto-pause and closing the app stop both motors.

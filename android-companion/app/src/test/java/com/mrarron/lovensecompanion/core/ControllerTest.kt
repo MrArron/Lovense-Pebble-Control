@@ -268,6 +268,50 @@ class ControllerTest {
         assertEquals("Dolce", s.sentValues(Controller.KEY_TOY_NAME).last())
     }
 
+    @Test fun nextToyOnTheOnlyToyLeavesItsSpeedsAlone() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D")
+        runCurrent()
+        s.controller.onMessage(msg("vibrate", 8, levelB = 2))
+        runCurrent()
+        val before = s.toys.dual.size
+        repeat(3) {
+            s.controller.onMessage(msg("ping", 8, levelB = 2))
+            s.controller.onMessage(msg("next_toy", 8, levelB = 2))
+            runCurrent()
+        }
+        assertEquals("nothing sent to the toy", before, s.toys.dual.size)
+        assertEquals(Triple(listOf("D"), 8, 2), s.toys.dual.last())
+    }
+
+    @Test fun nextToyFromAnOlderWatchAppFollowsItsLevels() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D")
+        runCurrent()
+        s.controller.onMessage(msg("vibrate", 8, levelB = 2))
+        s.controller.onMessage(msg("next_toy", 2, levelB = 2))
+        runCurrent()
+        assertEquals(Triple(listOf("D"), 2, 2), s.toys.dual.last())
+    }
+
+    @Test fun leavingADualToyCarriesMotorTwosLevel() = runTest {
+        val s = Setup(this)
+        s.toys.toys.value = listOf(Toy("D", "Dolce"), Toy("A", "Lush"))
+        s.controller.onWatchOpened()
+        s.toys.connect("D", "A")
+        runCurrent()
+        s.controller.onMessage(msg("next_toy")) // All Toys -> Dolce
+        s.controller.onMessage(msg("vibrate", 8, levelB = 2))
+        s.controller.onMessage(msg("next_toy", 8, levelB = 2)) // -> Lush
+        runCurrent()
+        assertTrue(s.toys.dual.contains(Triple(listOf("D"), 0, 0)))
+        assertEquals(Triple(listOf("A"), 2, 2), s.toys.dual.last())
+    }
+
     @Test fun alternateHandsOffBetweenMotors() = runTest {
         val s = Setup(this)
         s.toys.toys.value = listOf(Toy("D", "Dolce"))

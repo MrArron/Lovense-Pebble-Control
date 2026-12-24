@@ -142,6 +142,7 @@ class Controller(
         watchOpen = true
         disconnectJob?.cancel()
         toys.connectAll()
+        val oldLevels = intensity to levelB
         msg.intensity?.let { intensity = it }
         levelB = msg.levelB ?: intensity
         msg.pattern?.let { pattern = it }
@@ -155,7 +156,7 @@ class Controller(
                 active = false
                 stopPattern()
             }
-            "next_toy" -> nextToy()
+            "next_toy" -> nextToy(levelsChanged = oldLevels != (intensity to levelB))
             "hello" -> {
                 // Sent on launch and when the mode changes: resend everything.
                 sentBtState = null
@@ -168,18 +169,24 @@ class Controller(
         pushState()
     }
 
-    private fun nextToy() {
+    private fun nextToy(levelsChanged: Boolean) {
         val connected = connectedInOrder()
         // With one toy connected, "All Toys" would just repeat that toy, so it's left out.
         val options: List<String?> = if (connected.size == 1) connected else listOf<String?>(null) + connected
         val i = options.indexOf(selected).coerceAtLeast(0)
         val old = targets()
+        val wasDual = currentMotors() == 2
         selected = options[(i + 1) % options.size]
-        if (active) {
-            toys.setLevel(old - targets().toSet(), 0)
-            // The watch resets to "Both" on every target change and will resend its levels;
-            // until then play motor 1's level on every motor.
-            levelB = intensity
+        // Same rules as the watch's handle_target_change(): two-motor to two-motor keeps both
+        // levels, two-motor to one level carries motor 2's (the one Hold SELECT leaves from).
+        val isDual = currentMotors() == 2
+        if (wasDual && !isDual) intensity = levelB
+        if (!wasDual || !isDual) levelB = intensity
+        // With one toy connected the "next" toy is the same one: leave it playing undisturbed.
+        // Watch apps before 1.4.1 do change the levels here, so follow them if they did.
+        val now = targets()
+        if (active && (now != old || levelsChanged)) {
+            toys.setLevel(old - now.toSet(), 0)
             startPattern()
         }
         sendTarget()
